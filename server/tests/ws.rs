@@ -1,17 +1,27 @@
 //! End-to-end tests: a real server on a random port, real WebSocket clients.
 
-use std::time::Duration;
+use std::{
+    net::SocketAddr,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use futures_util::{SinkExt, StreamExt};
-use porch_server::{serve, Config, Limits};
+use porch_server::{serve, store::Store, Config, Limits};
 use serde_json::{json, Value};
 use tokio::{net::TcpListener, time::timeout};
-use tokio_tungstenite::{connect_async, tungstenite::Message, MaybeTlsStream, WebSocketStream};
+use tokio_tungstenite::{
+    connect_async,
+    tungstenite::{client::IntoClientRequest, Message},
+    MaybeTlsStream, WebSocketStream,
+};
 
 const PASSWORD: &str = "porch-test-password";
 
 struct Server {
     url: String,
+    addr: SocketAddr,
+    db_path: String,
     _dir: tempfile::TempDir,
 }
 
@@ -19,6 +29,11 @@ fn fast_limits() -> Limits {
     Limits {
         send_burst: 100_000.0,
         send_per_sec: 100_000.0,
+        read_burst: 100_000.0,
+        read_per_sec: 100_000.0,
+        voice_join_burst: 1_000.0,
+        voice_join_per_sec: 1_000.0,
+        session_check_interval: Duration::from_millis(50),
         hash_concurrency: 4,
         ..Limits::default()
     }
@@ -28,12 +43,13 @@ async fn start(limits: Limits, invite: Option<&str>) -> Server {
     let dir = tempfile::tempdir().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
+    let db_path = dir
+        .path()
+        .join("test.sqlite3")
+        .to_string_lossy()
+        .into_owned();
     let cfg = Config {
-        db_path: dir
-            .path()
-            .join("test.sqlite3")
-            .to_string_lossy()
-            .into_owned(),
+        db_path: db_path.clone(),
         invite: invite.map(str::to_owned),
         web_dir: None,
         realtime: None,
@@ -42,6 +58,8 @@ async fn start(limits: Limits, invite: Option<&str>) -> Server {
     tokio::spawn(serve(listener, cfg, std::future::pending()));
     Server {
         url: format!("ws://{addr}/ws"),
+        addr,
+        db_path,
         _dir: dir,
     }
 }
@@ -189,6 +207,10 @@ async fn channel_messages_reach_everyone_with_nonce() {
     let mine = alice.expect("message").await;
     let theirs = bob.expect("message").await;
     assert_eq!(mine["nonce"], "n1");
+    assert!(
+        theirs["nonce"].is_null(),
+        "client nonces are only echoed to the sender"
+    );
     assert_eq!(mine["message"], theirs["message"]);
     assert_eq!(
         theirs["message"]["text"], "hi[2J bob",
@@ -472,9 +494,11 @@ async fn garbage_gets_a_useful_error() {
 
 // ---- voice ----------------------------------------------------------------
 
+type ClosedLog = Arc<Mutex<Vec<(String, Vec<String>)>>>;
+
 /// A stand-in for Cloudflare Realtime that answers like the real API and
 /// checks the bearer token, so the proxy logic can be tested offline.
-async fn fake_realtime() -> String {
+async fn fake_realtime() -> (String, ClosedLog) {
     use axum::{
         extract::Path,
         http::{HeaderMap, StatusCode},
@@ -484,6 +508,9 @@ async fn fake_realtime() -> String {
     use std::sync::atomic::{AtomicU32, Ordering};
 
     static NEXT: AtomicU32 = AtomicU32::new(0);
+    let closed: ClosedLog = Arc::new(Mutex::new(Vec::new()));
+    let closed_route = closed.clone();
+
     fn authed(h: &HeaderMap) -> bool {
         h.get("authorization").and_then(|v| v.to_str().ok()) == Some("Bearer test-token")
     }
@@ -538,20 +565,44 @@ async fn fake_realtime() -> String {
                 assert_eq!(body["sessionDescription"]["type"], "answer");
                 Json(json!({}))
             }),
+        )
+        .route(
+            "/v1/apps/test-app/sessions/{sid}/tracks/close",
+            put(
+                move |Path(sid): Path<String>, h: HeaderMap, Json(body): Json<Value>| {
+                    let closed = closed_route.clone();
+                    async move {
+                        if !authed(&h) {
+                            return (StatusCode::UNAUTHORIZED, Json(json!({})));
+                        }
+                        assert_eq!(body["force"], true);
+                        let mids = body["tracks"]
+                            .as_array()
+                            .cloned()
+                            .unwrap_or_default()
+                            .into_iter()
+                            .filter_map(|t| t["mid"].as_str().map(str::to_owned))
+                            .collect();
+                        closed.lock().unwrap().push((sid, mids));
+                        (StatusCode::OK, Json(json!({})))
+                    }
+                },
+            ),
         );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    format!("http://{addr}/v1")
+    (format!("http://{addr}/v1"), closed)
 }
 
-async fn start_voice() -> Server {
-    let base_url = fake_realtime().await;
+async fn start_voice_with_log() -> (Server, ClosedLog) {
+    let (base_url, closed) = fake_realtime().await;
     let dir = tempfile::tempdir().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
+    let db_path = dir.path().join("v.sqlite3").to_string_lossy().into_owned();
     let cfg = Config {
-        db_path: dir.path().join("v.sqlite3").to_string_lossy().into_owned(),
+        db_path: db_path.clone(),
         invite: None,
         web_dir: None,
         realtime: Some(porch_server::voice::RealtimeConfig {
@@ -562,10 +613,19 @@ async fn start_voice() -> Server {
         limits: fast_limits(),
     };
     tokio::spawn(serve(listener, cfg, std::future::pending()));
-    Server {
-        url: format!("ws://{addr}/ws"),
-        _dir: dir,
-    }
+    (
+        Server {
+            url: format!("ws://{addr}/ws"),
+            addr,
+            db_path,
+            _dir: dir,
+        },
+        closed,
+    )
+}
+
+async fn start_voice() -> Server {
+    start_voice_with_log().await.0
 }
 
 impl Client {
@@ -692,4 +752,233 @@ async fn voice_seat_moves_to_the_newest_device() {
     assert_eq!(r["error"], "Join a voice room first.");
     phone.send(json!({"type": "voice_leave"})).await;
     desk.assert_nothing("voice_left").await;
+}
+
+#[tokio::test]
+async fn password_change_evicts_live_sessions_and_closes_voice() {
+    let (s, closed) = start_voice_with_log().await;
+    let mut alice = Client::register(&s, "alice").await;
+    let mut bob = Client::register(&s, "bob").await;
+
+    alice
+        .voice(1, json!({"type": "voice_join", "room": "#general"}))
+        .await;
+    alice
+        .voice(
+            2,
+            json!({"type": "voice_publish", "sdp": "v=0 offer", "mid": "0"}),
+        )
+        .await;
+    bob.expect("voice_state").await;
+    bob.expect("voice_state").await;
+
+    // Simulate `porch-server passwd alice` from a separate OS process.
+    let cli_store = Store::open(&s.db_path).unwrap();
+    assert!(cli_store.set_password("alice", "new-hash").unwrap());
+
+    assert!(
+        alice.next().await.is_none(),
+        "live WS connection should be closed after passwd revokes sessions"
+    );
+    assert_eq!(bob.expect("voice_left").await["user"], "alice");
+    assert_eq!(
+        bob.expect("presence").await,
+        json!({"type": "presence", "user": "alice", "online": false})
+    );
+
+    // Server should also force-close Alice's departed Cloudflare Realtime tracks.
+    let mut saw_close = false;
+    for _ in 0..40 {
+        if !closed.lock().unwrap().is_empty() {
+            saw_close = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        saw_close,
+        "expected server to call tracks/close on departed voice session"
+    );
+}
+
+#[tokio::test]
+async fn logout_evicts_sibling_connections_with_same_token() {
+    let s = start(fast_limits(), None).await;
+    let mut tab1 = Client::register(&s, "alice").await;
+    let mut tab2 = Client::connect(&s).await;
+    tab2.send(json!({"type": "resume", "token": tab1.token}))
+        .await;
+    tab2.expect("welcome").await;
+
+    tab1.send(json!({"type": "logout"})).await;
+    assert!(tab1.next().await.is_none());
+    assert!(
+        tab2.next().await.is_none(),
+        "sibling tab sharing the revoked token should also be closed"
+    );
+}
+
+#[tokio::test]
+async fn login_rejects_oversized_passwords_and_throttles_bad_invites() {
+    let s = start(
+        Limits {
+            login_failures: 2,
+            ..fast_limits()
+        },
+        Some("  secret-code\n"),
+    )
+    .await;
+
+    // Repeated bad invites across fresh connections hit the IP invite throttle.
+    for _ in 0..4 {
+        let mut c = Client::connect(&s).await;
+        c.send(json!({"type": "register", "username": "alice", "password": PASSWORD, "invite": "wrong"}))
+            .await;
+        assert_eq!(c.until("welcome").await["code"], "auth_failed");
+    }
+    let mut throttled = Client::connect(&s).await;
+    throttled
+        .send(json!({"type": "register", "username": "alice", "password": PASSWORD, "invite": "secret-code"}))
+        .await;
+    assert_eq!(throttled.until("welcome").await["code"], "rate_limited");
+
+    // Trimmed invite works on a fresh server, and oversized login passwords are rejected.
+    let s2 = start(fast_limits(), Some("  secret-code\n")).await;
+    let mut c = Client::connect(&s2).await;
+    c.send(json!({"type": "register", "username": "alice", "password": PASSWORD, "invite": "secret-code"}))
+        .await;
+    assert_eq!(c.expect("welcome").await["user"], "alice");
+
+    let (_, res) = Client::login(&s2, "alice", &"x".repeat(200)).await;
+    assert_eq!(res["code"], "auth_failed");
+}
+
+#[tokio::test]
+async fn rate_limits_and_bounds_on_mute_mark_read_history_and_channels() {
+    let s = start(
+        Limits {
+            max_channels: 2,
+            read_burst: 3.0,
+            read_per_sec: 0.01,
+            ..fast_limits()
+        },
+        None,
+    )
+    .await;
+    let mut alice = Client::register(&s, "alice").await;
+
+    // Channel cap (`general` + 1 new = 2).
+    alice
+        .send(json!({"type": "create_channel", "name": "two"}))
+        .await;
+    assert_eq!(alice.expect("channel_created").await["name"], "two");
+    alice
+        .send(json!({"type": "create_channel", "name": "three"}))
+        .await;
+    assert_eq!(alice.until("channel_created").await["code"], "bad_request");
+
+    // MarkRead rejects non-existent conversations.
+    alice
+        .send(json!({"type": "mark_read", "to": "#ghost", "id": 1}))
+        .await;
+    assert_eq!(alice.until("read").await["code"], "not_found");
+
+    // History normalizes `to` and enforces read rate limits.
+    alice
+        .send(json!({"type": "history", "to": " #GENERAL ", "before": null}))
+        .await;
+    let h = alice.expect("history").await;
+    assert_eq!(h["to"], "#general");
+    alice
+        .send(json!({"type": "history", "to": "#general", "before": null}))
+        .await;
+    alice.expect("history").await;
+    alice
+        .send(json!({"type": "history", "to": "#general", "before": null}))
+        .await;
+    assert_eq!(alice.until("history").await["code"], "rate_limited");
+}
+
+#[tokio::test]
+async fn voice_mute_deduplicates_and_rate_limits() {
+    let s = start_voice().await;
+    let mut alice = Client::register(&s, "alice").await;
+    let mut bob = Client::register(&s, "bob").await;
+
+    alice
+        .voice(1, json!({"type": "voice_join", "room": "#general"}))
+        .await;
+    bob.expect("voice_state").await;
+
+    alice
+        .send(json!({"type": "voice_mute", "muted": true}))
+        .await;
+    assert_eq!(bob.expect("voice_state").await["member"]["muted"], true);
+
+    // Setting the same mute state again must not broadcast a duplicate frame.
+    alice
+        .send(json!({"type": "voice_mute", "muted": true}))
+        .await;
+    bob.assert_nothing("voice_state").await;
+
+    // Flooding voice_mute exceeds the connection voice bucket (burst 30).
+    for i in 0..35 {
+        alice
+            .send(json!({"type": "voice_mute", "muted": i % 2 == 0}))
+            .await;
+    }
+    let err = alice.until("error").await;
+    assert_eq!(err["code"], "rate_limited");
+}
+
+#[tokio::test]
+async fn security_headers_and_origin_enforcement() {
+    let s = start(fast_limits(), None).await;
+
+    // HTTP endpoints include baseline security headers.
+    let resp = reqwest::get(format!("http://{}/healthz", s.addr))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        resp.headers()
+            .get("x-content-type-options")
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+    assert_eq!(
+        resp.headers()
+            .get("x-frame-options")
+            .and_then(|v| v.to_str().ok()),
+        Some("DENY")
+    );
+    assert!(resp.headers().contains_key("content-security-policy"));
+
+    // Cross-origin browser WebSocket upgrade from an external site is rejected.
+    let mut bad_req = s.url.clone().into_client_request().unwrap();
+    bad_req
+        .headers_mut()
+        .insert("Origin", "https://evil.example".parse().unwrap());
+    let err = connect_async(bad_req).await.unwrap_err();
+    assert!(
+        err.to_string().contains("403"),
+        "expected 403 Forbidden for foreign Origin, got {err}"
+    );
+
+    // Tauri desktop/Android Origin is accepted.
+    let mut tauri_req = s.url.clone().into_client_request().unwrap();
+    tauri_req
+        .headers_mut()
+        .insert("Origin", "http://tauri.localhost".parse().unwrap());
+    assert!(connect_async(tauri_req).await.is_ok());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sqlite_database_is_private_mode_600() {
+    use std::os::unix::fs::PermissionsExt;
+    let s = start(fast_limits(), None).await;
+    let _alice = Client::register(&s, "alice").await;
+    let mode = std::fs::metadata(&s.db_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "SQLite DB should be owner-only (0600)");
 }

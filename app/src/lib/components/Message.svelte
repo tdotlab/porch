@@ -7,10 +7,12 @@
   let { message, key, continued } = $props();
 
   const own = $derived(message.author === porch.me);
-  const html = $derived(render(message.text));
+  const html = $derived((porch.users.length, render(message.text)));
   const forMe = $derived(!own && mentions(message.text, porch.me));
   const editing = $derived(porch.editing === message.id);
-  const iso = $derived(new Date(message.created_at).toISOString());
+  const iso = $derived(
+    Number.isFinite(message.created_at) ? new Date(message.created_at).toISOString() : "",
+  );
 
   let confirming = $state(false);
   let editText = $state("");

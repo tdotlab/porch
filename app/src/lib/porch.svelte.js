@@ -17,12 +17,15 @@ import { Voice } from "./voice.svelte.js";
 const KEY = {
   server: "porch.server",
   token: "porch.token",
+  tokenServer: "porch.token_server",
   current: "porch.current",
 };
 
 const TYPING_TTL = 6000;
 const PENDING_TIMEOUT = 15_000;
 const NOTICE_FOR = 6000;
+const MAX_INACTIVE_MESSAGES = 200;
+const PROTOCOL_VERSION = 1;
 
 /** The conversation a message belongs to, from `me`'s side. */
 export function convOf(m, me) {
@@ -65,12 +68,19 @@ class Porch {
   conn = null;
   token = localStorage.getItem(KEY.token);
   pendingAuth = null;
+  pendingChannel = null;
   seq = 0;
   lastTypingSent = 0;
   noticeTimer;
 
   constructor() {
     setInterval(() => this.pruneTyping(), 1000);
+    const tokenServer = localStorage.getItem(KEY.tokenServer);
+    if (this.token && tokenServer !== null && tokenServer !== this.server) {
+      this.token = null;
+      localStorage.removeItem(KEY.token);
+      localStorage.removeItem(KEY.tokenServer);
+    }
     if (this.token) {
       this.phase = "resuming";
       this.startConnection();
@@ -84,6 +94,8 @@ class Porch {
     this.authError = "";
     this.server = server.trim();
     localStorage.setItem(KEY.server, this.server);
+    localStorage.removeItem(KEY.token);
+    localStorage.removeItem(KEY.tokenServer);
     this.token = null;
     this.pendingAuth =
       mode === "login"
@@ -101,11 +113,14 @@ class Porch {
   endSession(why) {
     const conn = this.conn;
     this.conn = null;
-    // Give the logout frame a moment to leave before the socket closes.
-    setTimeout(() => conn?.stop(), 150);
+    // Give the logout frame time to leave before the socket closes (the server
+    // normally closes it immediately on receiving `logout`).
+    setTimeout(() => conn?.stop(), 1500);
     this.token = null;
     localStorage.removeItem(KEY.token);
+    localStorage.removeItem(KEY.tokenServer);
     this.pendingAuth = null;
+    this.pendingChannel = null;
     this.me = "";
     this.convs = {};
     this.channels = [];
@@ -207,6 +222,10 @@ class Porch {
         if (!this.channels.includes(msg.name)) {
           this.channels = [...this.channels, msg.name].sort();
         }
+        if (this.pendingChannel === msg.name) {
+          this.pendingChannel = null;
+          this.open(`#${msg.name}`);
+        }
         return;
       case "user_joined":
         if (!this.users.includes(msg.user)) {
@@ -238,8 +257,13 @@ class Porch {
   }
 
   onWelcome(msg) {
+    if (msg.protocol !== undefined && msg.protocol !== PROTOCOL_VERSION) {
+      this.endSession(`This Porch client doesn't match the server (protocol ${msg.protocol}).`);
+      return;
+    }
     this.token = msg.token;
     localStorage.setItem(KEY.token, msg.token);
+    localStorage.setItem(KEY.tokenServer, this.server);
     this.pendingAuth = null;
     this.me = msg.user;
     setMe(msg.user);
@@ -281,7 +305,15 @@ class Porch {
         this.conn?.stop();
         this.conn = null;
         if (this.phase === "resuming") this.phase = "signed-out";
+      } else if (this.phase === "resuming") {
+        // Transient server error while resuming: close so Connection retries with backoff.
+        this.conn?.ws?.close();
       }
+      return;
+    }
+    if (this.pendingChannel && (code === "bad_request" || code === "taken" || code === "rate_limited")) {
+      this.pendingChannel = null;
+      this.toast(message);
       return;
     }
     // Requests are answered in order, so the oldest unconfirmed send is the
@@ -309,6 +341,11 @@ class Porch {
         const firstUnsent = conv.messages.findIndex((m) => m.state);
         if (firstUnsent < 0) conv.messages.push(message);
         else conv.messages.splice(firstUnsent, 0, message);
+      }
+      if (key !== this.current && conv.messages.length > MAX_INACTIVE_MESSAGES) {
+        const drop = conv.messages.length - MAX_INACTIVE_MESSAGES;
+        conv.messages = conv.messages.slice(drop);
+        conv.hasMore = true;
       }
     }
     conv.lastId = Math.max(conv.lastId, message.id);
@@ -464,7 +501,10 @@ class Porch {
   }
 
   createChannel(name) {
-    this.send({ type: "create_channel", name });
+    this.pendingChannel = name;
+    if (!this.send({ type: "create_channel", name })) {
+      this.pendingChannel = null;
+    }
   }
 
   toast(message) {

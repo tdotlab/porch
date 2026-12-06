@@ -36,12 +36,22 @@ pub fn password(raw: &str) -> Result<()> {
     Ok(())
 }
 
-/// Strip control characters (keeping newline and tab), normalize line
-/// endings, trim, and enforce the length limit.
+/// Unicode bidirectional override/isolate format characters that can visually
+/// spoof text and links in chat.
+fn is_bidi_format(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
+/// Strip control and bidi-override characters (keeping newline and tab),
+/// normalize line endings, trim, and enforce the length limit.
 pub fn text(raw: &str) -> Result<String> {
-    let cleaned: String = raw
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let cleaned: String = normalized
         .chars()
-        .filter(|&c| c == '\n' || c == '\t' || !c.is_control())
+        .filter(|&c| c == '\n' || c == '\t' || (!c.is_control() && !is_bidi_format(c)))
         .collect();
     let cleaned = cleaned.trim();
     if cleaned.is_empty() {
@@ -81,6 +91,14 @@ impl Target {
         match self {
             Self::Channel(name) => format!("#{name}"),
             Self::Dm(peer) => dm_key(me, peer),
+        }
+    }
+
+    /// Canonical target string as seen by the sender: `#name` or `@peer`.
+    pub fn canonical(&self) -> String {
+        match self {
+            Self::Channel(name) => format!("#{name}"),
+            Self::Dm(peer) => format!("@{peer}"),
         }
     }
 }
@@ -128,6 +146,7 @@ mod tests {
             text("hi\u{1b}[2J\u{1b}]0;x\u{7}\r\nthere\t!").unwrap(),
             "hi[2J]0;x\nthere\t!"
         );
+        assert_eq!(text("a\rb\u{202e}c\u{2066}d").unwrap(), "a\nbcd");
         assert!(text(" \n\t ").is_err());
         assert!(text(&"a".repeat(MAX_TEXT_CHARS + 1)).is_err());
         assert!(text(&"漢".repeat(MAX_TEXT_CHARS)).is_ok());

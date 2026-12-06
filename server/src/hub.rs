@@ -5,7 +5,7 @@
 //! to close. One stalled client can no longer freeze everyone else.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     sync::{Arc, Mutex, MutexGuard},
 };
 
@@ -33,6 +33,7 @@ impl Outbox {
 
 struct Conn {
     user: String,
+    token_hash: String,
     out: Outbox,
 }
 
@@ -46,6 +47,9 @@ pub struct Seat {
     pub session: String,
     pub live: bool,
     pub muted: bool,
+    /// Every transceiver `mid` published or pulled on `session`, so the server
+    /// can force-close them on Cloudflare when this seat ends.
+    pub mids: Vec<String>,
 }
 
 impl Seat {
@@ -77,24 +81,46 @@ impl Hub {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Register a signed-in connection and queue its first frame while the
-    /// lock is held, so nothing broadcast afterwards can arrive before it.
-    /// Returns the id and whether this is the user's first live connection.
-    pub fn attach(&self, user: &str, out: Outbox, first_frame: Utf8Bytes) -> (ConnId, bool) {
+    /// Register a signed-in connection atomically with its `Welcome` snapshot
+    /// and initial presence broadcast, so no presence or voice event can slip
+    /// between reading the roster and attaching the socket.
+    pub fn attach_with(
+        &self,
+        user: &str,
+        token_hash: String,
+        out: Outbox,
+        make_welcome: impl FnOnce(Vec<String>, Vec<VoiceMember>) -> Utf8Bytes,
+        presence: &Utf8Bytes,
+    ) -> ConnId {
         let mut inner = self.lock();
+        let mut online: BTreeSet<String> = inner.by_user.keys().cloned().collect();
+        online.insert(user.to_owned());
+        let online: Vec<String> = online.into_iter().collect();
+        let voice: Vec<VoiceMember> = inner.seats.iter().map(|(u, seat)| seat.member(u)).collect();
+        let welcome = make_welcome(online, voice);
+
         inner.next_id += 1;
         let id = inner.next_id;
-        out.push(first_frame);
+        out.push(welcome);
         inner.conns.insert(
             id,
             Conn {
                 user: user.to_owned(),
+                token_hash,
                 out,
             },
         );
         let ids = inner.by_user.entry(user.to_owned()).or_default();
         ids.push(id);
-        (id, ids.len() == 1)
+        let first = ids.len() == 1;
+        if first {
+            for conn in inner.conns.values() {
+                if conn.user != user {
+                    conn.out.push(presence.clone());
+                }
+            }
+        }
+        id
     }
 
     /// Remove a connection. Returns its user and whether they are now offline.
@@ -110,17 +136,52 @@ impl Hub {
         Some((conn.user, offline))
     }
 
+    /// Unique session token hashes held by currently signed-in connections.
+    pub fn active_token_hashes(&self) -> Vec<String> {
+        let inner = self.lock();
+        let mut set = HashSet::with_capacity(inner.conns.len());
+        for conn in inner.conns.values() {
+            set.insert(conn.token_hash.clone());
+        }
+        set.into_iter().collect()
+    }
+
+    /// Close every live connection authenticated with `token_hash`.
+    pub fn kick_token(&self, token_hash: &str) {
+        let inner = self.lock();
+        for conn in inner.conns.values() {
+            if conn.token_hash == token_hash {
+                conn.out.kill.notify_one();
+            }
+        }
+    }
+
+    /// Close every live connection whose token hash was confirmed revoked/expired.
+    pub fn kick_revoked_tokens(&self, revoked: &HashSet<String>) {
+        if revoked.is_empty() {
+            return;
+        }
+        let inner = self.lock();
+        for conn in inner.conns.values() {
+            if revoked.contains(&conn.token_hash) {
+                conn.out.kill.notify_one();
+            }
+        }
+    }
+
     // ---- voice seats ----------------------------------------------------
 
-    /// Seat a connection, replacing the user's previous seat. Returns the
-    /// connection that held it before, if it was a different one.
-    pub fn sit(&self, user: &str, seat: Seat) -> Option<Outbox> {
+    /// Seat a connection, replacing the user's previous seat. Returns the old
+    /// seat (so its Realtime tracks can be closed) and the previous connection
+    /// if it was a different one.
+    pub fn sit(&self, user: &str, seat: Seat) -> Option<(Seat, Option<Outbox>)> {
         let mut inner = self.lock();
         let conn = seat.conn;
         let old = inner.seats.insert(user.to_owned(), seat)?;
-        (old.conn != conn)
+        let displaced = (old.conn != conn)
             .then(|| inner.conns.get(&old.conn).map(|c| c.out.clone()))
-            .flatten()
+            .flatten();
+        Some((old, displaced))
     }
 
     /// This connection's seat, if it holds one.
@@ -137,27 +198,46 @@ impl Hub {
         self.lock().seats.get(user).cloned()
     }
 
-    /// Change this connection's seat in place; returns the new member state.
-    pub fn update_seat(
+    /// Record transceiver `mid`s associated with this connection's seat.
+    pub fn record_seat_mids(
         &self,
         user: &str,
         conn: ConnId,
-        f: impl FnOnce(&mut Seat),
+        mids: impl IntoIterator<Item = String>,
+    ) {
+        let mut inner = self.lock();
+        if let Some(seat) = inner.seats.get_mut(user).filter(|s| s.conn == conn) {
+            for mid in mids {
+                if !seat.mids.contains(&mid) {
+                    seat.mids.push(mid);
+                }
+            }
+        }
+    }
+
+    /// Change this connection's seat in place; returns the new member state
+    /// only if `f` returns true (indicating a visible state change).
+    pub fn update_seat_if(
+        &self,
+        user: &str,
+        conn: ConnId,
+        f: impl FnOnce(&mut Seat) -> bool,
     ) -> Option<VoiceMember> {
         let mut inner = self.lock();
         let seat = inner.seats.get_mut(user).filter(|s| s.conn == conn)?;
-        f(seat);
+        if !f(seat) {
+            return None;
+        }
         Some(seat.member(user))
     }
 
-    /// Give up this connection's seat. True if it held one.
-    pub fn stand(&self, user: &str, conn: ConnId) -> bool {
+    /// Give up this connection's seat, returning it if this connection held it.
+    pub fn stand(&self, user: &str, conn: ConnId) -> Option<Seat> {
         let mut inner = self.lock();
         if inner.seats.get(user).is_some_and(|s| s.conn == conn) {
-            inner.seats.remove(user);
-            true
+            inner.seats.remove(user)
         } else {
-            false
+            None
         }
     }
 
@@ -210,9 +290,22 @@ impl Hub {
     /// Everyone who can see a conversation: all users for a channel, the two
     /// members for a DM.
     pub fn to_conv(&self, conv: &str, frame: &Utf8Bytes) {
+        self.to_conv_except(conv, frame, None);
+    }
+
+    /// Everyone who can see a conversation, optionally skipping one connection.
+    pub fn to_conv_except(&self, conv: &str, frame: &Utf8Bytes, except_conn: Option<ConnId>) {
         match dm_members(conv) {
-            Some((a, b)) => self.to_users(&[a, b], frame, None),
-            None => self.to_all(frame, None),
+            Some((a, b)) if a == b => self.to_users(&[a], frame, except_conn),
+            Some((a, b)) => self.to_users(&[a, b], frame, except_conn),
+            None => {
+                let inner = self.lock();
+                for (&id, conn) in &inner.conns {
+                    if Some(id) != except_conn {
+                        conn.out.push(frame.clone());
+                    }
+                }
+            }
         }
     }
 

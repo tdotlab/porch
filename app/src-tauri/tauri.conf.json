@@ -27,7 +27,10 @@
         "connect-src": "'self' ws: wss: ipc: http://ipc.localhost",
         "img-src": "'self' data:",
         "style-src": "'self' 'unsafe-inline'",
-        "font-src": "'self' data:"
+        "font-src": "'self' data:",
+        "object-src": "'none'",
+        "base-uri": "'none'",
+        "frame-ancestors": "'none'"
       }
     }
   },

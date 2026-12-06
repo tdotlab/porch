@@ -58,6 +58,10 @@ DOMPurify.addHook("afterSanitizeAttributes", (node) => {
   if (node.tagName === "A") {
     node.setAttribute("target", "_blank");
     node.setAttribute("rel", "noopener noreferrer");
+    const href = node.getAttribute("href");
+    if (href && !node.getAttribute("title")) {
+      node.setAttribute("title", href);
+    }
   }
 });
 
@@ -75,8 +79,10 @@ export function render(text) {
   });
 }
 
-/** Whether `text` mentions `user` (case-insensitive, whole name). */
+/** Whether `text` mentions `user` outside code blocks/spans (case-insensitive, whole name). */
 export function mentions(text, user) {
+  if (!user) return false;
+  const plain = text.replace(/```[\s\S]*?```/g, " ").replace(/`[^`\n]+`/g, " ");
   const re = new RegExp(`(^|[^\\w@])@${user.replace(/[-]/g, "\\-")}(?![\\w-])`, "i");
-  return re.test(text);
+  return re.test(plain);
 }

@@ -54,7 +54,8 @@ export class Connection {
     try {
       ws = new WebSocket(this.url);
     } catch {
-      this.scheduleRetry();
+      this.handlers.status("closed");
+      if (!this.stopped) this.scheduleRetry();
       return;
     }
     this.ws = ws;
@@ -117,32 +118,48 @@ export class Connection {
   };
 }
 
+/** True only for loopback hosts where plaintext `ws://` stays on this machine. */
+export function isLoopbackHost(host) {
+  const h = String(host ?? "").toLowerCase();
+  return h === "localhost" || h === "::1" || h === "[::1]" || /^127(?:\.\d{1,3}){3}$/.test(h);
+}
+
 /**
  * Turn what someone typed ("porch.example.com", "localhost:7878",
  * "https://x.y/") into a WebSocket URL. Blank means "this page's server".
  */
 export function serverUrl(input) {
-  let raw = input.trim();
+  let raw = String(input ?? "").trim();
   if (!raw) {
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
     return `${proto}//${location.host}/ws`;
   }
-  if (!/^[a-z]+:\/\//i.test(raw)) {
-    const host = raw.split(/[/:]/)[0] ?? "";
-    const local =
-      host === "localhost" ||
-      /^127\./.test(host) ||
-      /^10\./.test(host) ||
-      /^192\.168\./.test(host) ||
-      /^172\.(1[6-9]|2\d|3[01])\./.test(host) ||
-      host.endsWith(".local");
-    raw = `${local ? "ws" : "wss"}://${raw}`;
+  if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(raw)) {
+    const probe = new URL(`http://${raw}`);
+    raw = `${isLoopbackHost(probe.hostname) ? "ws" : "wss"}://${raw}`;
   }
   const url = new URL(raw);
   if (url.protocol === "https:") url.protocol = "wss:";
-  if (url.protocol === "http:") url.protocol = "ws:";
-  if (url.pathname === "/" || url.pathname === "") url.pathname = "/ws";
+  else if (url.protocol === "http:") url.protocol = "ws:";
+  if (url.protocol !== "ws:" && url.protocol !== "wss:") {
+    throw new Error(`Unsupported server protocol: ${url.protocol}`);
+  }
+  if (url.pathname === "/" || url.pathname === "") {
+    url.pathname = "/ws";
+  } else if (!url.pathname.endsWith("/ws")) {
+    url.pathname = `${url.pathname.replace(/\/+$/, "")}/ws`;
+  }
   return url.toString();
+}
+
+/** True when `input` resolves to plaintext `ws://` over a non-loopback network. */
+export function isInsecureServerUrl(input) {
+  try {
+    const url = new URL(serverUrl(input));
+    return url.protocol === "ws:" && !isLoopbackHost(url.hostname);
+  } catch {
+    return false;
+  }
 }
 
 /** The host part of a server address, for the status line. */

@@ -47,6 +47,8 @@ export class Voice {
   audioCtx = null;
   meters = new Map();
   meterTimer;
+  iceRetries = 0;
+  iceTimer;
   /** Rejoin this room once the socket is back (we lose the seat when it drops). */
   rejoin = null;
 
@@ -96,6 +98,7 @@ export class Voice {
     if (this.phase === "idle" && !this.room) return;
     this.gen++;
     this.rejoin = null;
+    this.iceRetries = 0;
     this.send({ type: "voice_leave" });
     this.teardown();
     if (this.members[this.me]) delete this.members[this.me];
@@ -140,6 +143,10 @@ export class Voice {
     this.members = {};
     this.enabled = false;
     this.muted = false;
+    if (this.audioCtx) {
+      void this.audioCtx.close().catch(() => {});
+      this.audioCtx = null;
+    }
   }
 
   onMessage(msg) {
@@ -160,6 +167,8 @@ export class Voice {
         const before = old ? { room: old.room, live: old.live } : undefined;
         this.members[m.user] = m;
         if (m.user === this.me) return;
+        const h = this.heard.get(m.user);
+        if (h) h.audio.muted = Boolean(m.muted);
         const wasHere = before && before.room === this.room && before.live;
         const isHere = m.room === this.room && m.live;
         if (wasHere && !isHere) this.drop(m.user);
@@ -236,10 +245,24 @@ export class Voice {
     const pc = new RTCPeerConnection({ iceServers: ICE, bundlePolicy: "max-bundle" });
     this.pc = pc;
     pc.onconnectionstatechange = () => {
-      if (pc !== this.pc || pc.connectionState !== "failed") return;
-      // ICE gave up (network change, sleep): start over in the same room.
+      if (pc !== this.pc) return;
+      if (pc.connectionState === "connected") {
+        this.iceRetries = 0;
+        return;
+      }
+      if (pc.connectionState !== "failed") return;
+      if (this.iceRetries >= 4) {
+        this.leave();
+        this.toast("Voice couldn't connect. Check your network or firewall.");
+        return;
+      }
+      // ICE gave up (network change, sleep): retry with bounded backoff.
+      const delay = Math.min(8000, 500 * 2 ** this.iceRetries++);
       this.toast("Voice dropped. Reconnecting...");
-      if (this.room) void this.join(this.room, true);
+      clearTimeout(this.iceTimer);
+      this.iceTimer = setTimeout(() => {
+        if (gen === this.gen && this.room) void this.join(this.room, true);
+      }, delay);
     };
 
     const track = this.mic.getAudioTracks()[0];
@@ -305,6 +328,7 @@ export class Voice {
     // Chromium only plays remote WebRTC audio through a media element.
     const audio = new Audio();
     audio.autoplay = true;
+    audio.muted = Boolean(this.members[user]?.muted);
     audio.srcObject = stream;
     void audio.play().catch(() => {});
     this.heard.set(user, { audio, track });
@@ -365,6 +389,8 @@ export class Voice {
     for (const user of [...this.meters.keys()]) this.unmeter(user);
     clearInterval(this.meterTimer);
     this.meterTimer = undefined;
+    clearTimeout(this.iceTimer);
+    this.iceTimer = undefined;
     if (this.pc) {
       this.pc.onconnectionstatechange = null;
       this.pc.close();

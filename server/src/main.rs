@@ -52,6 +52,25 @@ enum Command {
     Users,
 }
 
+fn non_empty(opt: Option<String>) -> Option<String> {
+    opt.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
+}
+
+fn warn_cli_secrets() {
+    let exposed = std::env::args_os().any(|arg| {
+        let s = arg.to_string_lossy();
+        s == "--invite"
+            || s.starts_with("--invite=")
+            || s == "--cf-app-token"
+            || s.starts_with("--cf-app-token=")
+    });
+    if exposed {
+        tracing::warn!(
+            "secrets passed on the command line are visible to other local users; prefer PORCH_INVITE / PORCH_CF_APP_TOKEN environment variables"
+        );
+    }
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
@@ -64,6 +83,7 @@ async fn main() -> anyhow::Result<()> {
 
     match cli.command.unwrap_or(Command::Serve) {
         Command::Serve => {
+            warn_cli_secrets();
             let ServeArgs {
                 bind,
                 invite,
@@ -71,6 +91,9 @@ async fn main() -> anyhow::Result<()> {
                 cf_app_id,
                 cf_app_token,
             } = cli.serve;
+            let invite = non_empty(invite);
+            let cf_app_id = non_empty(cf_app_id);
+            let cf_app_token = non_empty(cf_app_token);
             let realtime = match (cf_app_id, cf_app_token) {
                 (Some(app_id), Some(app_token)) => Some(RealtimeConfig {
                     base_url: RealtimeConfig::BASE_URL.into(),

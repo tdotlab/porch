@@ -92,7 +92,8 @@ impl Realtime {
     pub fn new(cfg: &RealtimeConfig) -> anyhow::Result<Self> {
         Ok(Self {
             http: reqwest::Client::builder()
-                .timeout(Duration::from_secs(10))
+                .connect_timeout(Duration::from_secs(5))
+                .timeout(Duration::from_secs(8))
                 .build()?,
             apps: format!("{}/apps/{}", cfg.base_url.trim_end_matches('/'), cfg.app_id),
             token: cfg.app_token.clone(),
@@ -210,6 +211,21 @@ impl Realtime {
             reqwest::Method::PUT,
             &format!("/sessions/{session}/renegotiate"),
             Some(json!({"sessionDescription": {"type": "answer", "sdp": answer}})),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Force-close tracks on a departed session so media forwarding stops immediately.
+    pub async fn close_tracks(&self, session: &str, mids: &[String]) -> Result<()> {
+        if mids.is_empty() {
+            return Ok(());
+        }
+        let tracks: Vec<Value> = mids.iter().map(|m| json!({"mid": m})).collect();
+        self.call(
+            reqwest::Method::PUT,
+            &format!("/sessions/{session}/tracks/close"),
+            Some(json!({"tracks": tracks, "force": true})),
         )
         .await?;
         Ok(())

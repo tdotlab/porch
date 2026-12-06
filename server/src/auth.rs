@@ -41,19 +41,37 @@ pub fn verify_password(stored: Option<&str>, password: &str) -> bool {
     ok && real
 }
 
-/// Per-username failed-login counter. Five misses lock the name for the rest
-/// of a fifteen-minute window, across every connection.
+/// Constant-time equality for 32-byte digests (e.g. SHA-256 invite hashes).
+pub fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    for i in 0..32 {
+        diff |= std::hint::black_box(a[i] ^ b[i]);
+    }
+    std::hint::black_box(diff) == 0
+}
+
+/// Bounded per-key failed-attempt counter. `max_failures` misses lock the key
+/// for the rest of `window`, while hard-capping memory even under fresh random
+/// key floods.
 pub struct Throttle {
     max_failures: u32,
     window: Duration,
+    max_entries: usize,
     entries: Mutex<HashMap<String, (u32, Instant)>>,
 }
 
 impl Throttle {
+    const DEFAULT_MAX_ENTRIES: usize = 4_096;
+
     pub fn new(max_failures: u32, window: Duration) -> Self {
+        Self::with_capacity(max_failures, window, Self::DEFAULT_MAX_ENTRIES)
+    }
+
+    pub fn with_capacity(max_failures: u32, window: Duration, max_entries: usize) -> Self {
         Self {
             max_failures,
             window,
+            max_entries: max_entries.max(1),
             entries: Mutex::new(HashMap::new()),
         }
     }
@@ -62,16 +80,16 @@ impl Throttle {
         self.entries.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    pub fn check(&self, user: &str) -> Result<()> {
+    pub fn check(&self, key: &str, message_subject: &str) -> Result<()> {
         let entries = self.entries();
-        if let Some(&(count, since)) = entries.get(user) {
+        if let Some(&(count, since)) = entries.get(key) {
             let elapsed = since.elapsed();
             if count >= self.max_failures && elapsed < self.window {
                 let minutes = (self.window - elapsed).as_secs().div_ceil(60).max(1);
                 return Err(Error::user(
                     ErrorCode::RateLimited,
                     format!(
-                        "Too many wrong passwords for {user}. Try again in {minutes} minute{}.",
+                        "Too many failed attempts for {message_subject}. Try again in {minutes} minute{}.",
                         if minutes == 1 { "" } else { "s" }
                     ),
                 ));
@@ -80,23 +98,35 @@ impl Throttle {
         Ok(())
     }
 
-    pub fn fail(&self, user: &str) {
+    pub fn fail(&self, key: &str) {
         let mut entries = self.entries();
-        if entries.len() > 10_000 {
+        if !entries.contains_key(key) && entries.len() >= self.max_entries {
             let window = self.window;
             entries.retain(|_, (_, since)| since.elapsed() < window);
+            if entries.len() >= self.max_entries {
+                if let Some(oldest) = entries
+                    .iter()
+                    .min_by_key(|(_, (_, since))| *since)
+                    .map(|(k, _)| k.clone())
+                {
+                    entries.remove(&oldest);
+                }
+            }
         }
-        let entry = entries
-            .entry(user.to_owned())
-            .or_insert((0, Instant::now()));
+        let entry = entries.entry(key.to_owned()).or_insert((0, Instant::now()));
         if entry.1.elapsed() >= self.window {
             *entry = (0, Instant::now());
         }
-        entry.0 += 1;
+        entry.0 = entry.0.saturating_add(1);
     }
 
-    pub fn clear(&self, user: &str) {
-        self.entries().remove(user);
+    pub fn clear(&self, key: &str) {
+        self.entries().remove(key);
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries().len()
     }
 }
 
@@ -149,13 +179,32 @@ mod tests {
     fn throttle_locks_after_max_failures() {
         let t = Throttle::new(3, Duration::from_secs(60));
         for _ in 0..3 {
-            t.check("alice").unwrap();
+            t.check("alice", "alice").unwrap();
             t.fail("alice");
         }
-        assert!(t.check("alice").is_err());
-        assert!(t.check("bob").is_ok());
+        assert!(t.check("alice", "alice").is_err());
+        assert!(t.check("bob", "bob").is_ok());
         t.clear("alice");
-        assert!(t.check("alice").is_ok());
+        assert!(t.check("alice", "alice").is_ok());
+    }
+
+    #[test]
+    fn throttle_is_bounded_under_fresh_key_floods() {
+        let t = Throttle::with_capacity(3, Duration::from_secs(600), 16);
+        for i in 0..200 {
+            t.fail(&format!("u{i}"));
+            assert!(t.len() <= 16);
+        }
+        assert_eq!(t.len(), 16);
+    }
+
+    #[test]
+    fn ct_eq_checks_32_byte_digests() {
+        let a = [0x42u8; 32];
+        let mut b = a;
+        assert!(ct_eq_32(&a, &b));
+        b[31] ^= 1;
+        assert!(!ct_eq_32(&a, &b));
     }
 
     #[test]

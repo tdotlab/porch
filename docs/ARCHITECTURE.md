@@ -28,7 +28,10 @@ stored under a canonical key, `@alice:bob`, so both sides see the same history.
 
 Fan-out never blocks. Each connection has a bounded outbound queue; when it fills, that
 connection is closed and the client reconnects and catches up from history. Clients are
-rate-limited per action, and frames over 64 KiB are refused.
+rate-limited per action (including reads, channel creation, and voice), frames over 64 KiB
+are refused, unauthenticated sockets must sign in within 15 s, `/ws` checks `Origin` headers,
+HTTP responses include CSP and baseline security headers, and a background sweeper drops live
+sockets whose sessions were revoked (for example by `porch-server passwd`).
 
 ## Client (`app/src`)
 
@@ -79,9 +82,14 @@ until the publisher's media has reached it, so pulls that come back short retry 
 the client rejoins; if ICE fails it tears down and rejoins. Speaking rings come from an
 `AnalyserNode` per stream (RMS over a threshold, held for 350 ms).
 
-Known gap: pulled transceivers from people who left stay on the connection until the
-next rejoin. Fine for a dozen friends; a long session with lots of churn would want
-Realtime's tracks/close.
+When a seat leaves, drops, moves to another device, or is revoked, the server force-closes
+that departed session's published and pulled tracks on Cloudflare (`tracks/close` with
+`force: true`) so media forwarding stops immediately.
+
+Known gap: pulled transceivers on remaining listeners' connections stay allocated until the
+next rejoin (though Cloudflare stops forwarding departed publishers' closed tracks). Fine for
+a dozen friends; a long session with lots of churn would want negotiated client-side
+`tracks/close`.
 
 ## Desktop and Android (`app/src-tauri`)
 

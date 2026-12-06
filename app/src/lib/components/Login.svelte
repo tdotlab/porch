@@ -1,5 +1,6 @@
 <script>
   import { porch } from "../porch.svelte.js";
+  import { isInsecureServerUrl } from "../conn.js";
   import { isTauri, primeNotifications } from "../platform.js";
 
   let register = $state(false);
@@ -10,6 +11,7 @@
 
   // A browser that loaded Porch from the server itself already knows where it is.
   const needsServer = isTauri;
+  const insecureServer = $derived(needsServer && !!server.trim() && isInsecureServerUrl(server));
 
   function submit(e) {
     e.preventDefault();
@@ -34,6 +36,9 @@
           spellcheck="false"
           required
         />
+        {#if insecureServer}
+          <small class="warn">Unencrypted ws:// connection: passwords and messages can be read on the network.</small>
+        {/if}
       </label>
     {/if}
 
@@ -173,6 +178,10 @@
     margin: 0;
     font-size: 13px;
     color: var(--error);
+  }
+
+  .warn {
+    color: var(--attention);
   }
 
   .go {

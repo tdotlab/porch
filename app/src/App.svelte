@@ -1,6 +1,6 @@
 <script>
   import { porch } from "./lib/porch.svelte.js";
-  import { hostOf } from "./lib/conn.js";
+  import { hostOf, isInsecureServerUrl } from "./lib/conn.js";
   import Chat from "./lib/components/Chat.svelte";
   import Login from "./lib/components/Login.svelte";
   import Sidebar from "./lib/components/Sidebar.svelte";
@@ -8,12 +8,14 @@
   let menuOpen = $state(false);
 
   const host = $derived(hostOf(porch.server));
+  const insecure = $derived(isInsecureServerUrl(porch.server));
   // The status line: a passing notice wins, then trouble, then the usual.
   const status = $derived.by(() => {
     if (porch.notice) return { text: porch.notice, tone: "notice" };
     if (porch.phase === "signed-out") return { text: "Not signed in", tone: "" };
     if (porch.phase === "resuming") return { text: `Connecting to ${host}...`, tone: "" };
     if (porch.status !== "open") return { text: `Reconnecting to ${host}...`, tone: "warn" };
+    if (insecure) return { text: `Connected to ${host} (unencrypted) as ${porch.me}`, tone: "warn" };
     return { text: `Connected to ${host} as ${porch.me}`, tone: "" };
   });
 
@@ -50,7 +52,7 @@
   {#if porch.phase === "signed-out"}
     <Login />
   {:else if porch.phase === "resuming"}
-    <main class="waiting" aria-busy="true">Connecting...</main>
+    <main class="waiting" aria-busy="true">{porch.authError || "Connecting..."}</main>
   {:else}
     <div class="body" class:menu-open={menuOpen}>
       <div class="side">

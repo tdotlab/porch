@@ -3,13 +3,14 @@
 //! group, and WAL keeps reads cheap.
 
 use std::{
+    collections::HashSet,
     fs,
     path::Path,
     sync::{Mutex, MutexGuard},
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use rand::RngCore;
+use argon2::password_hash::rand_core::{OsRng, RngCore};
 use rusqlite::{params, Connection, OptionalExtension};
 use sha2::{Digest, Sha256};
 
@@ -27,8 +28,27 @@ pub fn now_ms() -> i64 {
         .as_millis() as i64
 }
 
-fn token_hash(token: &str) -> String {
+pub fn token_hash(token: &str) -> String {
     hex::encode(Sha256::digest(token.as_bytes()))
+}
+
+#[cfg(unix)]
+fn set_mode_600(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+}
+
+#[cfg(unix)]
+fn precreate_private_file(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(path)?;
+    set_mode_600(path)
 }
 
 /// Each entry moves the schema forward by one version. Never edit an entry
@@ -76,17 +96,30 @@ pub struct Store {
 impl Store {
     pub fn open(path: &str) -> anyhow::Result<Self> {
         if path != ":memory:" {
-            if let Some(parent) = Path::new(path).parent() {
+            let db_path = Path::new(path);
+            if let Some(parent) = db_path.parent() {
                 if !parent.as_os_str().is_empty() {
                     fs::create_dir_all(parent)?;
                 }
             }
+            #[cfg(unix)]
+            precreate_private_file(db_path)?;
         }
         let mut db = Connection::open(path)?;
         db.pragma_update(None, "journal_mode", "WAL")?;
         db.pragma_update(None, "synchronous", "NORMAL")?;
         db.pragma_update(None, "foreign_keys", "ON")?;
         db.busy_timeout(std::time::Duration::from_secs(5))?;
+        #[cfg(unix)]
+        if path != ":memory:" {
+            for suffix in ["-wal", "-shm"] {
+                let sidecar = format!("{path}{suffix}");
+                let sidecar_path = Path::new(&sidecar);
+                if sidecar_path.exists() {
+                    let _ = set_mode_600(sidecar_path);
+                }
+            }
+        }
 
         let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
         let version = usize::try_from(version).unwrap_or(usize::MAX);
@@ -181,7 +214,7 @@ impl Store {
     /// Issue a new session token. Only its hash is stored.
     pub fn create_session(&self, username: &str) -> Result<String> {
         let mut raw = [0u8; 32];
-        rand::rngs::OsRng.fill_bytes(&mut raw);
+        OsRng.fill_bytes(&mut raw);
         let token = hex::encode(raw);
         let now = now_ms();
         self.lock().execute(
@@ -212,6 +245,48 @@ impl Store {
         Ok(user)
     }
 
+    /// Return the subset of `candidates` whose sessions still exist and haven't expired.
+    pub fn live_token_hashes(&self, candidates: &[String]) -> Result<HashSet<String>> {
+        if candidates.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let cutoff = now_ms() - SESSION_TTL_MS;
+        let db = self.lock();
+        let mut stmt =
+            db.prepare_cached("SELECT 1 FROM sessions WHERE token_hash = ?1 AND last_seen >= ?2")?;
+        let mut valid = HashSet::with_capacity(candidates.len());
+        for hash in candidates {
+            if stmt
+                .query_row(params![hash, cutoff], |_| Ok(()))
+                .optional()?
+                .is_some()
+            {
+                valid.insert(hash.clone());
+            }
+        }
+        Ok(valid)
+    }
+
+    /// Refresh a live session's `last_seen` timestamp. Returns false if the
+    /// session was revoked or expired.
+    pub fn touch_session(&self, token_hash: &str) -> Result<bool> {
+        let now = now_ms();
+        let updated = self.lock().execute(
+            "UPDATE sessions SET last_seen = ?2 WHERE token_hash = ?1 AND last_seen >= ?3",
+            params![token_hash, now, now - SESSION_TTL_MS],
+        )?;
+        Ok(updated > 0)
+    }
+
+    /// Remove sessions that have been inactive past `SESSION_TTL_MS`.
+    pub fn prune_expired_sessions(&self) -> Result<usize> {
+        let removed = self.lock().execute(
+            "DELETE FROM sessions WHERE last_seen < ?1",
+            [now_ms() - SESSION_TTL_MS],
+        )?;
+        Ok(removed)
+    }
+
     pub fn revoke(&self, token: &str) -> Result<()> {
         self.lock().execute(
             "DELETE FROM sessions WHERE token_hash = ?1",
@@ -237,17 +312,28 @@ impl Store {
             .is_some())
     }
 
-    pub fn create_channel(&self, name: &str, by: &str) -> Result<()> {
-        let inserted = self.lock().execute(
-            "INSERT OR IGNORE INTO channels (name, created_by, created_at) VALUES (?1, ?2, ?3)",
-            params![name, by, now_ms()],
-        )?;
-        if inserted == 0 {
+    pub fn create_channel(&self, name: &str, by: &str, max_channels: usize) -> Result<()> {
+        let db = self.lock();
+        let exists = db
+            .query_row("SELECT 1 FROM channels WHERE name = ?1", [name], |_| Ok(()))
+            .optional()?
+            .is_some();
+        if exists {
             return Err(Error::user(
                 ErrorCode::Taken,
                 format!("#{name} already exists."),
             ));
         }
+        let count: i64 = db.query_row("SELECT COUNT(*) FROM channels", [], |r| r.get(0))?;
+        if usize::try_from(count).unwrap_or(usize::MAX) >= max_channels {
+            return Err(Error::bad(format!(
+                "Servers are limited to {max_channels} channels."
+            )));
+        }
+        db.execute(
+            "INSERT INTO channels (name, created_by, created_at) VALUES (?1, ?2, ?3)",
+            params![name, by, now_ms()],
+        )?;
         Ok(())
     }
 
@@ -379,15 +465,29 @@ impl Store {
         Ok(out)
     }
 
-    /// Move a read marker forward. Returns false if it was already there.
-    pub fn mark_read(&self, user: &str, conv: &str, id: i64) -> Result<bool> {
-        let changed = self.lock().execute(
+    /// Move a read marker forward, clamping to the conversation's latest message id.
+    /// Returns the stored id if it moved forward, or None if unchanged / empty.
+    pub fn mark_read(&self, user: &str, conv: &str, id: i64) -> Result<Option<i64>> {
+        if id <= 0 {
+            return Ok(None);
+        }
+        let db = self.lock();
+        let max_id: i64 = db.query_row(
+            "SELECT COALESCE(MAX(id), 0) FROM messages WHERE conv = ?1",
+            [conv],
+            |r| r.get(0),
+        )?;
+        if max_id == 0 {
+            return Ok(None);
+        }
+        let clamped = id.min(max_id);
+        let changed = db.execute(
             "INSERT INTO reads (username, conv, last_read) VALUES (?1, ?2, ?3)
              ON CONFLICT (username, conv) DO UPDATE SET last_read = excluded.last_read
              WHERE excluded.last_read > reads.last_read",
-            params![user, conv, id],
+            params![user, conv, clamped],
         )?;
-        Ok(changed > 0)
+        Ok((changed > 0).then_some(clamped))
     }
 }
 
@@ -456,8 +556,12 @@ mod tests {
             }]
         );
         assert!(s.conv_states("carol").unwrap().is_empty());
-        assert!(s.mark_read("alice", "@alice:bob", m.id).unwrap());
-        assert!(!s.mark_read("alice", "@alice:bob", m.id - 1).unwrap());
+        assert_eq!(
+            s.mark_read("alice", "@alice:bob", m.id).unwrap(),
+            Some(m.id)
+        );
+        assert_eq!(s.mark_read("alice", "@alice:bob", m.id - 1).unwrap(), None);
+        assert_eq!(s.mark_read("alice", "@alice:bob", i64::MAX).unwrap(), None);
         assert_eq!(s.conv_states("alice").unwrap()[0].last_read, m.id);
     }
 

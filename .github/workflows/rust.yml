@@ -4,6 +4,9 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   server:
     runs-on: ${{ matrix.os }}
@@ -37,5 +40,7 @@ jobs:
           cache: npm
           cache-dependency-path: app/package-lock.json
       - run: npm ci
+      - name: Test
+        run: npm test
       - name: Build
         run: npm run build

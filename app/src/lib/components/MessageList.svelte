@@ -1,6 +1,7 @@
 <script>
   import { onMount, untrack } from "svelte";
   import { porch, label } from "../porch.svelte.js";
+  import { appIsVisible } from "../platform.js";
   import { dayLabel, sameDay } from "../time.js";
   import Message from "./Message.svelte";
 
@@ -83,7 +84,7 @@
   // Reading the bottom of a conversation marks it read.
   $effect(() => {
     void conv.lastId;
-    if (stuck && conv.loaded && document.visibilityState === "visible") {
+    if (stuck && conv.loaded && appIsVisible()) {
       porch.markSeen(conv.key);
     }
   });
@@ -96,7 +97,7 @@
     });
     if (content) ro.observe(content);
     const seen = () => {
-      if (stuck && document.visibilityState === "visible") porch.markSeen(conv.key);
+      if (stuck && appIsVisible()) porch.markSeen(conv.key);
     };
     window.addEventListener("focus", seen);
     document.addEventListener("visibilitychange", seen);

@@ -2,12 +2,21 @@
 
 export const isTauri = "__TAURI_INTERNALS__" in window;
 
+const ALLOWED_EXTERNAL_PROTOCOLS = new Set(["http:", "https:", "mailto:"]);
+
 export async function openExternal(url) {
+  let parsed;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return;
+  }
+  if (!ALLOWED_EXTERNAL_PROTOCOLS.has(parsed.protocol)) return;
   if (isTauri) {
     const { openUrl } = await import("@tauri-apps/plugin-opener");
-    await openUrl(url);
+    await openUrl(parsed.toString());
   } else {
-    window.open(url, "_blank", "noopener,noreferrer");
+    window.open(parsed.toString(), "_blank", "noopener,noreferrer");
   }
 }
 

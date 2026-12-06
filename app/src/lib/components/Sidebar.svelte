@@ -25,7 +25,7 @@
     if (!name) return;
     if (porch.channels.includes(name)) return go(`#${name}`);
     porch.createChannel(name);
-    setTimeout(() => porch.channels.includes(name) && go(`#${name}`), 300);
+    onnavigate?.();
   }
 </script>
 

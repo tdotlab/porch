@@ -1,13 +1,21 @@
 //! HTTP routes and the per-connection WebSocket session.
 
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 
 use axum::{
     extract::{
         ws::{Message, Utf8Bytes, WebSocket, WebSocketUpgrade},
-        State,
+        ConnectInfo, FromRequestParts, Request, State,
     },
-    response::Response,
+    http::{header, HeaderMap, HeaderValue, StatusCode},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
     routing::get,
     Router,
 };
@@ -15,8 +23,8 @@ use futures_util::{SinkExt, StreamExt};
 use sha2::{Digest, Sha256};
 use tokio::{
     net::TcpListener,
-    sync::{mpsc, Notify, Semaphore},
-    time::timeout,
+    sync::{mpsc, Notify, OwnedSemaphorePermit, Semaphore},
+    time::{interval, timeout, MissedTickBehavior},
 };
 use tower_http::services::{ServeDir, ServeFile};
 
@@ -28,10 +36,14 @@ use crate::{
         ClientMessage, ErrorCode, ServerMessage, VoiceTrack, MAX_FRAME_BYTES, MAX_SDP_BYTES,
         PROTOCOL_VERSION,
     },
-    store::Store,
+    store::{self, Store},
     validate::{self, Target},
     voice::{Realtime, RealtimeConfig},
 };
+
+const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self' ws: wss:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
+const SESSION_TOUCH_EVERY: Duration = Duration::from_secs(5 * 60);
+const SESSION_PRUNE_EVERY: Duration = Duration::from_secs(60 * 60);
 
 /// Tunables. Defaults suit a small group on a small VPS; tests shrink them.
 #[derive(Debug, Clone)]
@@ -41,16 +53,32 @@ pub struct Limits {
     /// Messages, edits and deletes: burst size and sustained rate.
     pub send_burst: f64,
     pub send_per_sec: f64,
+    /// History, mark_read and ping requests: burst size and sustained rate.
+    pub read_burst: f64,
+    pub read_per_sec: f64,
+    /// Per-user voice_join calls (each creates a Cloudflare Realtime session).
+    pub voice_join_burst: f64,
+    pub voice_join_per_sec: f64,
     /// Close a connection that sends nothing (not even a ping) for this long.
     pub idle_timeout: Duration,
+    /// Close an unauthenticated connection that doesn't sign in within this long.
+    pub auth_timeout: Duration,
     /// Close a connection whose socket won't take a frame for this long.
     pub write_timeout: Duration,
+    /// How often to check active connections against revoked/expired DB sessions.
+    pub session_check_interval: Duration,
     pub login_failures: u32,
     pub login_window: Duration,
     /// Failed sign-ins on one connection before it is closed.
     pub conn_auth_failures: u32,
     /// Concurrent Argon2 hashes (about 19 MiB each).
     pub hash_concurrency: usize,
+    /// Maximum concurrent WebSocket connections.
+    pub max_connections: usize,
+    /// Maximum total channels allowed on the server.
+    pub max_channels: usize,
+    /// Extra allowed `Origin` values for `/ws` beyond same-host, loopback and Tauri.
+    pub allowed_origins: Vec<String>,
 }
 
 impl Default for Limits {
@@ -59,12 +87,21 @@ impl Default for Limits {
             queue: 512,
             send_burst: 10.0,
             send_per_sec: 3.0,
+            read_burst: 30.0,
+            read_per_sec: 10.0,
+            voice_join_burst: 4.0,
+            voice_join_per_sec: 0.5,
             idle_timeout: Duration::from_secs(75),
+            auth_timeout: Duration::from_secs(15),
             write_timeout: Duration::from_secs(15),
+            session_check_interval: Duration::from_secs(2),
             login_failures: 5,
             login_window: Duration::from_secs(15 * 60),
             conn_auth_failures: 5,
             hash_concurrency: 2,
+            max_connections: 256,
+            max_channels: 100,
+            allowed_origins: Vec::new(),
         }
     }
 }
@@ -85,24 +122,49 @@ pub struct App {
     hub: Hub,
     invite_hash: Option<[u8; 32]>,
     throttle: Throttle,
+    ip_throttle: Throttle,
+    invite_throttle: Throttle,
     hashing: Semaphore,
-    realtime: Option<Realtime>,
+    hash_waiters: Semaphore,
+    db_permits: Semaphore,
+    conns: Arc<Semaphore>,
+    user_voice_joins: Mutex<HashMap<String, Bucket>>,
+    realtime: Option<Arc<Realtime>>,
     limits: Limits,
 }
 
 impl App {
     pub fn new(cfg: &Config) -> anyhow::Result<Arc<Self>> {
+        let hash_concurrency = cfg.limits.hash_concurrency.max(1);
         Ok(Arc::new(Self {
             store: Store::open(&cfg.db_path)?,
             hub: Hub::default(),
             invite_hash: cfg
                 .invite
                 .as_deref()
+                .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(|s| Sha256::digest(s.as_bytes()).into()),
             throttle: Throttle::new(cfg.limits.login_failures, cfg.limits.login_window),
-            hashing: Semaphore::new(cfg.limits.hash_concurrency.max(1)),
-            realtime: cfg.realtime.as_ref().map(Realtime::new).transpose()?,
+            ip_throttle: Throttle::new(
+                cfg.limits.login_failures.saturating_mul(3),
+                cfg.limits.login_window,
+            ),
+            invite_throttle: Throttle::new(
+                cfg.limits.login_failures.saturating_mul(2),
+                cfg.limits.login_window,
+            ),
+            hashing: Semaphore::new(hash_concurrency),
+            hash_waiters: Semaphore::new((hash_concurrency * 4).max(4)),
+            db_permits: Semaphore::new(16),
+            conns: Arc::new(Semaphore::new(cfg.limits.max_connections.max(1))),
+            user_voice_joins: Mutex::new(HashMap::new()),
+            realtime: cfg
+                .realtime
+                .as_ref()
+                .map(Realtime::new)
+                .transpose()?
+                .map(Arc::new),
             limits: cfg.limits.clone(),
         }))
     }
@@ -111,22 +173,39 @@ impl App {
         &self.store
     }
 
-    /// Run a blocking database call off the async threads.
+    /// Run a blocking database call off the async threads, bounding concurrent waiters.
     async fn db<T, F>(self: &Arc<Self>, f: F) -> Result<T>
     where
         T: Send + 'static,
         F: FnOnce(&Store) -> Result<T> + Send + 'static,
     {
+        let _permit = self
+            .db_permits
+            .acquire()
+            .await
+            .map_err(anyhow::Error::from)?;
         let app = self.clone();
         tokio::task::spawn_blocking(move || f(&app.store)).await?
     }
 
     async fn hash(&self, password: String) -> Result<String> {
+        let _wait = self.hash_waiters.try_acquire().map_err(|_| {
+            Error::user(
+                ErrorCode::RateLimited,
+                "Server is busy signing people in. Try again in a moment.",
+            )
+        })?;
         let _permit = self.hashing.acquire().await.map_err(anyhow::Error::from)?;
         Ok(tokio::task::spawn_blocking(move || auth::hash_password(&password)).await??)
     }
 
     async fn verify(&self, stored: Option<String>, password: String) -> Result<bool> {
+        let _wait = self.hash_waiters.try_acquire().map_err(|_| {
+            Error::user(
+                ErrorCode::RateLimited,
+                "Server is busy signing people in. Try again in a moment.",
+            )
+        })?;
         let _permit = self.hashing.acquire().await.map_err(anyhow::Error::from)?;
         Ok(
             tokio::task::spawn_blocking(move || {
@@ -135,6 +214,55 @@ impl App {
             .await?,
         )
     }
+
+    fn take_voice_join(&self, user: &str) -> Result<()> {
+        let mut map = self
+            .user_voice_joins
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !map.contains_key(user) && map.len() >= 1024 {
+            map.clear();
+        }
+        let bucket = map.entry(user.to_owned()).or_insert_with(|| {
+            Bucket::new(self.limits.voice_join_burst, self.limits.voice_join_per_sec)
+        });
+        if bucket.take() {
+            Ok(())
+        } else {
+            Err(Error::user(ErrorCode::RateLimited, "Slow down a little."))
+        }
+    }
+
+    fn close_seat_tracks(&self, seat: Seat) {
+        let Some(realtime) = self.realtime.clone() else {
+            return;
+        };
+        if seat.mids.is_empty() {
+            return;
+        }
+        tokio::spawn(async move {
+            if let Err(err) = realtime.close_tracks(&seat.session, &seat.mids).await {
+                tracing::debug!(
+                    session = seat.session,
+                    "closing departed voice tracks failed: {err}"
+                );
+            }
+        });
+    }
+}
+
+async fn security_headers(req: Request, next: Next) -> Response {
+    let mut resp = next.run(req).await;
+    let h = resp.headers_mut();
+    h.entry(header::CONTENT_SECURITY_POLICY)
+        .or_insert_with(|| HeaderValue::from_static(CSP));
+    h.entry(header::X_CONTENT_TYPE_OPTIONS)
+        .or_insert_with(|| HeaderValue::from_static("nosniff"));
+    h.entry(header::X_FRAME_OPTIONS)
+        .or_insert_with(|| HeaderValue::from_static("DENY"));
+    h.entry(header::REFERRER_POLICY)
+        .or_insert_with(|| HeaderValue::from_static("no-referrer"));
+    resp
 }
 
 pub fn router(app: Arc<App>, web_dir: Option<PathBuf>) -> Router {
@@ -142,13 +270,14 @@ pub fn router(app: Arc<App>, web_dir: Option<PathBuf>) -> Router {
         .route("/ws", get(ws_upgrade))
         .route("/healthz", get(|| async { "ok" }))
         .with_state(app);
-    match web_dir {
+    let router = match web_dir {
         Some(dir) => {
             let index = dir.join("index.html");
             router.fallback_service(ServeDir::new(dir).fallback(ServeFile::new(index)))
         }
         None => router,
-    }
+    };
+    router.layer(middleware::from_fn(security_headers))
 }
 
 /// Serve until ctrl-c (or the future resolves), then close every socket.
@@ -158,21 +287,153 @@ pub async fn serve(
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> anyhow::Result<()> {
     let app = App::new(&cfg)?;
+    let sweeper_app = app.clone();
+    let sweeper = tokio::spawn(async move {
+        let mut tick = interval(sweeper_app.limits.session_check_interval);
+        tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        tick.tick().await;
+        let mut last_prune = Instant::now();
+        loop {
+            tick.tick().await;
+            let active = sweeper_app.hub.active_token_hashes();
+            if !active.is_empty() {
+                let checked = active.clone();
+                if let Ok(valid) = sweeper_app
+                    .db(move |st| st.live_token_hashes(&active))
+                    .await
+                {
+                    let revoked: std::collections::HashSet<String> =
+                        checked.into_iter().filter(|h| !valid.contains(h)).collect();
+                    sweeper_app.hub.kick_revoked_tokens(&revoked);
+                }
+            }
+            if last_prune.elapsed() >= SESSION_PRUNE_EVERY {
+                last_prune = Instant::now();
+                let _ = sweeper_app.db(|st| st.prune_expired_sessions()).await;
+            }
+        }
+    });
+
     let closer = app.clone();
     let router = router(app, cfg.web_dir.clone());
-    axum::serve(listener, router)
-        .with_graceful_shutdown(async move {
-            shutdown.await;
-            closer.hub.close_all();
-        })
-        .await?;
+    axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(async move {
+        shutdown.await;
+        sweeper.abort();
+        closer.hub.close_all();
+    })
+    .await?;
     Ok(())
 }
 
-async fn ws_upgrade(State(app): State<Arc<App>>, ws: WebSocketUpgrade) -> Response {
+struct PeerIp(IpAddr);
+
+fn forwarded_ip(headers: &HeaderMap) -> Option<IpAddr> {
+    let raw = headers.get("x-forwarded-for")?.to_str().ok()?;
+    raw.rsplit(',')
+        .find_map(|part| part.trim().parse::<IpAddr>().ok())
+}
+
+impl<S: Send + Sync> FromRequestParts<S> for PeerIp {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        _state: &S,
+    ) -> std::result::Result<Self, Self::Rejection> {
+        let peer = parts
+            .extensions
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|ci| ci.0.ip());
+        let ip = match peer {
+            Some(ip) if ip.is_loopback() => forwarded_ip(&parts.headers).unwrap_or(ip),
+            Some(ip) => ip,
+            None => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        };
+        Ok(Self(ip))
+    }
+}
+
+fn origin_authority(origin: &str) -> Option<(&str, &str)> {
+    let (scheme, rest) = origin.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("http")
+        && !scheme.eq_ignore_ascii_case("https")
+        && !scheme.eq_ignore_ascii_case("tauri")
+    {
+        return None;
+    }
+    let authority = rest.split('/').next()?;
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority.bytes().any(|b| b.is_ascii_whitespace())
+    {
+        return None;
+    }
+    Some((scheme, authority))
+}
+
+fn strip_port(host: &str) -> &str {
+    if let Some(end) = host.strip_prefix('[').and_then(|s| s.find(']')) {
+        &host[..=end + 1]
+    } else {
+        host.split(':').next().unwrap_or(host)
+    }
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let h = strip_port(host);
+    h.eq_ignore_ascii_case("localhost") || h == "[::1]" || h == "::1" || h.starts_with("127.")
+}
+
+fn origin_allowed(headers: &HeaderMap, extra: &[String]) -> bool {
+    let Some(raw) = headers.get(header::ORIGIN) else {
+        return true; // Non-browser WebSocket clients omit Origin.
+    };
+    let Ok(origin) = raw.to_str() else {
+        return false;
+    };
+    if origin.eq_ignore_ascii_case("tauri://localhost")
+        || origin.eq_ignore_ascii_case("http://tauri.localhost")
+        || origin.eq_ignore_ascii_case("https://tauri.localhost")
+    {
+        return true;
+    }
+    if extra
+        .iter()
+        .any(|allowed| allowed.eq_ignore_ascii_case(origin))
+    {
+        return true;
+    }
+    let Some((_, authority)) = origin_authority(origin) else {
+        return false;
+    };
+    let Some(req_host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    if authority.eq_ignore_ascii_case(req_host) {
+        return true;
+    }
+    is_loopback_host(authority) && is_loopback_host(req_host)
+}
+
+async fn ws_upgrade(
+    State(app): State<Arc<App>>,
+    PeerIp(peer_ip): PeerIp,
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+) -> Response {
+    if !origin_allowed(&headers, &app.limits.allowed_origins) {
+        return (StatusCode::FORBIDDEN, "Origin not allowed.").into_response();
+    }
+    let Ok(permit) = app.conns.clone().try_acquire_owned() else {
+        return (StatusCode::SERVICE_UNAVAILABLE, "Server is busy.").into_response();
+    };
     ws.max_message_size(MAX_FRAME_BYTES)
         .max_frame_size(MAX_FRAME_BYTES)
-        .on_upgrade(move |socket| session(app, socket))
+        .on_upgrade(move |socket| session(app, socket, peer_ip, permit))
 }
 
 fn frame(msg: &ServerMessage) -> Utf8Bytes {
@@ -198,19 +459,28 @@ struct Signed {
     id: ConnId,
     user: String,
     token: String,
+    token_hash: String,
+    last_touched: Instant,
 }
 
 struct Session {
     app: Arc<App>,
+    peer_ip: IpAddr,
     out: Outbox,
     signed: Option<Signed>,
     auth_failures: u32,
     sends: Bucket,
+    reads: Bucket,
     typing: Bucket,
     voice: Bucket,
 }
 
-async fn session(app: Arc<App>, socket: WebSocket) {
+async fn session(
+    app: Arc<App>,
+    socket: WebSocket,
+    peer_ip: IpAddr,
+    _conn_permit: OwnedSemaphorePermit,
+) {
     let (mut sink, mut stream) = socket.split();
     let (tx, mut rx) = mpsc::channel::<Utf8Bytes>(app.limits.queue);
     let kill = Arc::new(Notify::new());
@@ -236,25 +506,37 @@ async fn session(app: Arc<App>, socket: WebSocket) {
     });
 
     let mut s = Session {
+        peer_ip,
         out: Outbox { tx, kill },
         signed: None,
         auth_failures: 0,
         sends: Bucket::new(app.limits.send_burst, app.limits.send_per_sec),
+        reads: Bucket::new(app.limits.read_burst, app.limits.read_per_sec),
         typing: Bucket::new(4.0, 1.0),
         voice: Bucket::new(30.0, 3.0),
         app,
     };
     let idle = s.app.limits.idle_timeout;
+    let auth_deadline = tokio::time::Instant::now() + s.app.limits.auth_timeout;
     let mut writer_done = false;
 
     loop {
+        let wait = if s.signed.is_some() {
+            idle
+        } else {
+            let rem = auth_deadline.saturating_duration_since(tokio::time::Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            rem.min(idle)
+        };
         let next = tokio::select! {
             _ = &mut writer => { writer_done = true; break; }
-            next = timeout(idle, stream.next()) => next,
+            next = timeout(wait, stream.next()) => next,
         };
         let msg = match next {
             Ok(Some(Ok(msg))) => msg,
-            _ => break, // idle timeout, closed, or protocol error
+            _ => break, // idle/auth timeout, closed, or protocol error
         };
         let flow = match msg {
             Message::Text(text) => s.handle_text(text.as_str()).await,
@@ -334,14 +616,49 @@ impl Session {
         }
     }
 
+    fn read_limit(&mut self) -> Result<()> {
+        if self.reads.take() {
+            Ok(())
+        } else {
+            Err(Error::user(ErrorCode::RateLimited, "Slow down a little."))
+        }
+    }
+
+    async fn maybe_touch_session(&mut self) -> Result<bool> {
+        let Some(signed) = self.signed.as_ref() else {
+            return Ok(true);
+        };
+        if signed.last_touched.elapsed() < SESSION_TOUCH_EVERY {
+            return Ok(true);
+        }
+        let hash = signed.token_hash.clone();
+        let alive = self.app.db(move |st| st.touch_session(&hash)).await?;
+        if alive {
+            if let Some(s) = self.signed.as_mut() {
+                s.last_touched = Instant::now();
+            }
+        }
+        Ok(alive)
+    }
+
     async fn handle(&mut self, msg: ClientMessage) -> Result<Flow> {
         use ClientMessage as C;
         let auth_msg = matches!(msg, C::Register { .. } | C::Login { .. } | C::Resume { .. });
         if auth_msg && self.signed.is_some() {
             return Err(Error::bad("Already signed in."));
         }
+        if !matches!(msg, C::Logout) && !self.maybe_touch_session().await? {
+            self.out.push(error_frame(
+                ErrorCode::TokenInvalid,
+                "Your session ended. Sign in again.",
+            ));
+            return Ok(Flow::Close);
+        }
         match msg {
-            C::Ping => self.reply(&ServerMessage::Pong),
+            C::Ping => {
+                self.read_limit()?;
+                self.reply(&ServerMessage::Pong);
+            }
             C::Register {
                 username,
                 password,
@@ -352,7 +669,9 @@ impl Session {
             C::Logout => {
                 if let Some(s) = &self.signed {
                     let token = s.token.clone();
+                    let hash = s.token_hash.clone();
                     self.app.db(move |st| st.revoke(&token)).await?;
+                    self.app.hub.kick_token(&hash);
                 }
                 return Ok(Flow::Close);
             }
@@ -361,7 +680,7 @@ impl Session {
             C::Send { to, text, nonce } => self.send(to, text, nonce).await?,
             C::Edit { id, text } => self.edit(id, text).await?,
             C::Delete { id } => self.delete(id).await?,
-            C::Typing { to } => self.typing(to)?,
+            C::Typing { to } => self.typing(to).await?,
             C::MarkRead { to, id } => self.mark_read(to, id).await?,
             C::VoiceJoin { rid, room } => {
                 let r = self.voice_join(room).await;
@@ -393,10 +712,15 @@ impl Session {
         password: String,
         invite: Option<String>,
     ) -> Result<()> {
+        let ip_key = self.peer_ip.to_string();
+        self.app.ip_throttle.check(&ip_key, "this address")?;
         if let Some(expected) = self.app.invite_hash {
+            self.app.invite_throttle.check(&ip_key, "invite codes")?;
             let given: [u8; 32] =
                 Sha256::digest(invite.unwrap_or_default().trim().as_bytes()).into();
-            if given != expected {
+            if !auth::ct_eq_32(&given, &expected) {
+                self.app.invite_throttle.fail(&ip_key);
+                self.app.ip_throttle.fail(&ip_key);
                 return Err(Error::user(
                     ErrorCode::AuthFailed,
                     "That invite code isn't right.",
@@ -436,8 +760,17 @@ impl Session {
 
     async fn login(&mut self, username: String, password: String) -> Result<()> {
         let wrong = || Error::user(ErrorCode::AuthFailed, "Wrong username or password.");
+        let ip_key = self.peer_ip.to_string();
+        self.app.ip_throttle.check(&ip_key, "this address")?;
         let user = validate::username(&username).map_err(|_| wrong())?;
-        self.app.throttle.check(&user)?;
+        let user_key = format!("{ip_key}:{user}");
+        self.app.throttle.check(&user_key, &user)?;
+        if password.is_empty() || password.len() > 512 || password.chars().count() > 128 {
+            self.app.throttle.fail(&user_key);
+            self.app.ip_throttle.fail(&ip_key);
+            tracing::info!(user, "failed login");
+            return Err(wrong());
+        }
         let stored = self
             .app
             .db({
@@ -446,11 +779,12 @@ impl Session {
             })
             .await?;
         if !self.app.verify(stored, password).await? {
-            self.app.throttle.fail(&user);
+            self.app.throttle.fail(&user_key);
+            self.app.ip_throttle.fail(&ip_key);
             tracing::info!(user, "failed login");
             return Err(wrong());
         }
-        self.app.throttle.clear(&user);
+        self.app.throttle.clear(&user_key);
         let token = self
             .app
             .db({
@@ -462,6 +796,8 @@ impl Session {
     }
 
     async fn resume(&mut self, token: String) -> Result<()> {
+        let ip_key = self.peer_ip.to_string();
+        self.app.ip_throttle.check(&ip_key, "this address")?;
         let user = self
             .app
             .db({
@@ -470,6 +806,7 @@ impl Session {
             })
             .await?
             .ok_or_else(|| {
+                self.app.ip_throttle.fail(&ip_key);
                 Error::user(
                     ErrorCode::TokenInvalid,
                     "Your session ended. Sign in again.",
@@ -486,33 +823,39 @@ impl Session {
                 move |st| Ok((st.channels()?, st.users()?, st.conv_states(&u)?))
             })
             .await?;
-        // `online` is computed before attaching, so add ourselves explicitly.
-        let mut online = self.app.hub.online();
-        if !online.contains(&user) {
-            online.push(user.clone());
-            online.sort();
-        }
-        let welcome = frame(&ServerMessage::Welcome {
-            protocol: PROTOCOL_VERSION,
+        let token_hash = store::token_hash(&token);
+        let presence = frame(&ServerMessage::Presence {
             user: user.clone(),
-            token: token.clone(),
-            channels,
-            users,
-            online,
-            convs,
-            voice_enabled: self.app.realtime.is_some(),
-            voice: self.app.hub.voice_roster(),
+            online: true,
         });
-        let (id, first) = self.app.hub.attach(&user, self.out.clone(), welcome);
-        if first {
-            let presence = frame(&ServerMessage::Presence {
-                user: user.clone(),
-                online: true,
-            });
-            self.app.hub.to_all(&presence, Some(&user));
-        }
+        let voice_enabled = self.app.realtime.is_some();
+        let id = self.app.hub.attach_with(
+            &user,
+            token_hash.clone(),
+            self.out.clone(),
+            |online, voice| {
+                frame(&ServerMessage::Welcome {
+                    protocol: PROTOCOL_VERSION,
+                    user: user.clone(),
+                    token: token.clone(),
+                    channels,
+                    users,
+                    online,
+                    convs,
+                    voice_enabled,
+                    voice,
+                })
+            },
+            &presence,
+        );
         tracing::info!(user, conn = id, "signed in");
-        self.signed = Some(Signed { id, user, token });
+        self.signed = Some(Signed {
+            id,
+            user,
+            token,
+            token_hash,
+            last_touched: Instant::now(),
+        });
         Ok(())
     }
 
@@ -521,13 +864,14 @@ impl Session {
         let Some(signed) = self.signed.take() else {
             return;
         };
-        if self.app.hub.stand(&signed.user, signed.id) {
+        if let Some(seat) = self.app.hub.stand(&signed.user, signed.id) {
             self.app.hub.to_all(
                 &frame(&ServerMessage::VoiceLeft {
                     user: signed.user.clone(),
                 }),
                 None,
             );
+            self.app.close_seat_tracks(seat);
         }
         if let Some((user, offline)) = self.app.hub.detach(signed.id) {
             if offline {
@@ -572,10 +916,11 @@ impl Session {
         let me = self.require_user()?.user.clone();
         self.rate_limit()?;
         let name = validate::channel(&name)?;
+        let max_channels = self.app.limits.max_channels;
         self.app
             .db({
                 let n = name.clone();
-                move |st| st.create_channel(&n, &me)
+                move |st| st.create_channel(&n, &me, max_channels)
             })
             .await?;
         self.app
@@ -585,10 +930,12 @@ impl Session {
     }
 
     async fn history(&mut self, to: String, before: Option<i64>) -> Result<()> {
-        let (_, key) = self.conv(&to).await?;
+        self.require_user()?;
+        self.read_limit()?;
+        let (target, key) = self.conv(&to).await?;
         let (messages, has_more) = self.app.db(move |st| st.history(&key, before)).await?;
         self.reply(&ServerMessage::History {
-            to,
+            to: target.canonical(),
             messages,
             has_more,
         });
@@ -596,12 +943,13 @@ impl Session {
     }
 
     async fn send(&mut self, to: String, text: String, nonce: Option<String>) -> Result<()> {
-        self.require_user()?;
+        let signed = self.require_user()?;
+        let conn_id = signed.id;
+        let me = signed.user.clone();
         self.rate_limit()?;
         let text = validate::text(&text)?;
         let nonce = nonce.filter(|n| n.len() <= 64);
         let (_, key) = self.conv(&to).await?;
-        let me = self.require_user()?.user.clone();
         let (conv, message) = self
             .app
             .db(move |st| {
@@ -610,9 +958,19 @@ impl Session {
                 Ok((key, m))
             })
             .await?;
-        self.app
-            .hub
-            .to_conv(&conv, &frame(&ServerMessage::Message { message, nonce }));
+        // Echo the client-local nonce only to the sending connection.
+        self.reply(&ServerMessage::Message {
+            message: message.clone(),
+            nonce,
+        });
+        self.app.hub.to_conv_except(
+            &conv,
+            &frame(&ServerMessage::Message {
+                message,
+                nonce: None,
+            }),
+            Some(conn_id),
+        );
         Ok(())
     }
 
@@ -642,12 +1000,15 @@ impl Session {
         Ok(())
     }
 
-    fn typing(&mut self, to: String) -> Result<()> {
+    async fn typing(&mut self, to: String) -> Result<()> {
         let me = self.require_user()?.user.clone();
         if !self.typing.take() {
             return Ok(()); // excess typing pings are dropped quietly
         }
-        match Target::parse(&to)? {
+        let Ok((target, _)) = self.conv(&to).await else {
+            return Ok(());
+        };
+        match target {
             Target::Channel(name) => {
                 let f = frame(&ServerMessage::Typing {
                     user: me.clone(),
@@ -670,12 +1031,18 @@ impl Session {
     async fn mark_read(&mut self, to: String, id: i64) -> Result<()> {
         let signed = self.require_user()?;
         let (me, conn) = (signed.user.clone(), signed.id);
-        let key = Target::parse(&to)?.key(&me);
+        self.read_limit()?;
+        let (target, key) = self.conv(&to).await?;
         let user = me.clone();
-        if self.app.db(move |st| st.mark_read(&user, &key, id)).await? {
-            self.app
-                .hub
-                .to_users(&[&me], &frame(&ServerMessage::Read { to, id }), Some(conn));
+        if let Some(clamped) = self.app.db(move |st| st.mark_read(&user, &key, id)).await? {
+            self.app.hub.to_users(
+                &[&me],
+                &frame(&ServerMessage::Read {
+                    to: target.canonical(),
+                    id: clamped,
+                }),
+                Some(conn),
+            );
         }
         Ok(())
     }
@@ -725,7 +1092,7 @@ impl Session {
     fn realtime(&self) -> &Realtime {
         self.app
             .realtime
-            .as_ref()
+            .as_deref()
             .expect("voice_ready checked realtime")
     }
 
@@ -745,23 +1112,31 @@ impl Session {
 
     async fn voice_join(&mut self, room: String) -> Result<(Option<String>, Vec<VoiceTrack>)> {
         let (me, conn) = self.voice_ready()?;
+        self.app.take_voice_join(&me)?;
         let room = match self.conv(&room).await?.0 {
             Target::Channel(name) => format!("#{name}"),
             Target::Dm(_) => return Err(Error::bad("Voice rooms belong to channels.")),
         };
         let session = self.realtime().new_session().await?;
+        if self.out.tx.is_closed() {
+            return Err(Error::bad("Connection closed while joining voice."));
+        }
         let seat = Seat {
             conn,
             room,
             session,
             live: false,
             muted: false,
+            mids: Vec::new(),
         };
         let member = seat.member(&me);
-        if let Some(old) = self.app.hub.sit(&me, seat) {
-            old.push(frame(&ServerMessage::VoiceEnded {
-                reason: "You joined voice on another device.".into(),
-            }));
+        if let Some((old_seat, old_out)) = self.app.hub.sit(&me, seat) {
+            if let Some(old) = old_out {
+                old.push(frame(&ServerMessage::VoiceEnded {
+                    reason: "You joined voice on another device.".into(),
+                }));
+            }
+            self.app.close_seat_tracks(old_seat);
         }
         tracing::info!(user = me, room = member.room, "joined voice");
         self.app
@@ -782,7 +1157,12 @@ impl Session {
         }
         let seat = self.my_seat(&me, conn)?;
         let answer = self.realtime().publish(&seat.session, &sdp, &mid).await?;
-        if let Some(member) = self.app.hub.update_seat(&me, conn, |s| s.live = true) {
+        self.app.hub.record_seat_mids(&me, conn, [mid]);
+        if let Some(member) = self.app.hub.update_seat_if(&me, conn, |s| {
+            let changed = !s.live;
+            s.live = true;
+            changed
+        }) {
             self.app
                 .hub
                 .to_all(&frame(&ServerMessage::VoiceState { member }), None);
@@ -797,7 +1177,10 @@ impl Session {
         let (me, conn) = self.voice_ready()?;
         let seat = self.my_seat(&me, conn)?;
         let mut wanted: Vec<(String, String)> = Vec::new();
-        for user in users.into_iter().take(32) {
+        for raw_user in users.into_iter().take(32) {
+            let Ok(user) = validate::username(&raw_user) else {
+                continue;
+            };
             if user == me || wanted.iter().any(|(u, _)| *u == user) {
                 continue;
             }
@@ -812,7 +1195,7 @@ impl Session {
         }
         let sessions: Vec<String> = wanted.iter().map(|(_, s)| s.clone()).collect();
         let pulled = self.realtime().pull(&seat.session, &sessions).await?;
-        let tracks = pulled
+        let tracks: Vec<VoiceTrack> = pulled
             .tracks
             .into_iter()
             .filter_map(|t| {
@@ -820,6 +1203,9 @@ impl Session {
                 Some(VoiceTrack { user, mid: t.mid })
             })
             .collect();
+        self.app
+            .hub
+            .record_seat_mids(&me, conn, tracks.iter().map(|t| t.mid.clone()));
         Ok((pulled.offer, tracks))
     }
 
@@ -832,9 +1218,14 @@ impl Session {
     }
 
     fn voice_mute(&mut self, muted: bool) -> Result<()> {
-        let signed = self.require_user()?;
-        let (me, conn) = (signed.user.clone(), signed.id);
-        if let Some(member) = self.app.hub.update_seat(&me, conn, |s| s.muted = muted) {
+        let (me, conn) = self.voice_ready()?;
+        if let Some(member) = self.app.hub.update_seat_if(&me, conn, |s| {
+            if s.muted == muted {
+                return false;
+            }
+            s.muted = muted;
+            true
+        }) {
             self.app
                 .hub
                 .to_all(&frame(&ServerMessage::VoiceState { member }), None);
@@ -844,12 +1235,13 @@ impl Session {
 
     fn voice_leave(&mut self) -> Result<()> {
         let signed = self.require_user()?;
-        if self.app.hub.stand(&signed.user, signed.id) {
+        if let Some(seat) = self.app.hub.stand(&signed.user, signed.id) {
             let user = signed.user.clone();
             tracing::info!(user, "left voice");
             self.app
                 .hub
                 .to_all(&frame(&ServerMessage::VoiceLeft { user }), None);
+            self.app.close_seat_tracks(seat);
         }
         Ok(())
     }
