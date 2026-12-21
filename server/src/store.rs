@@ -3,7 +3,7 @@
 //! group, and WAL keeps reads cheap.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet, VecDeque},
     fs,
     path::Path,
     sync::{Mutex, MutexGuard},
@@ -20,6 +20,9 @@ use crate::validate::{dm_members, view_of};
 
 /// Sessions unused for this long stop working.
 const SESSION_TTL_MS: i64 = 90 * 24 * 60 * 60 * 1000;
+
+/// How many of each author's latest sends are remembered for retries.
+const RECENT_SENDS: usize = 64;
 
 pub fn now_ms() -> i64 {
     SystemTime::now()
@@ -91,6 +94,8 @@ const MIGRATIONS: &[&str] = &[
 
 pub struct Store {
     db: Mutex<Connection>,
+    /// `(nonce, message id)` of each author's latest sends.
+    recent: Mutex<HashMap<String, VecDeque<(String, i64)>>>,
 }
 
 impl Store {
@@ -143,7 +148,10 @@ impl Store {
             "DELETE FROM sessions WHERE last_seen < ?1",
             [now_ms() - SESSION_TTL_MS],
         )?;
-        Ok(Self { db: Mutex::new(db) })
+        Ok(Self {
+            db: Mutex::new(db),
+            recent: Mutex::default(),
+        })
     }
 
     fn lock(&self) -> MutexGuard<'_, Connection> {
@@ -222,6 +230,23 @@ impl Store {
             params![token_hash(&token), username, now],
         )?;
         Ok(token)
+    }
+
+    /// Like [`Self::create_session`], but only while `password_hash` is still
+    /// the user's password. Checking a password takes long enough for
+    /// [`Self::set_password`] to run in between, and a sign-in with the old
+    /// password must not outlive that.
+    pub fn create_session_with(
+        &self,
+        username: &str,
+        password_hash: &str,
+    ) -> Result<Option<String>> {
+        let token = self.create_session(username)?;
+        if self.password_hash(username)?.as_deref() == Some(password_hash) {
+            return Ok(Some(token));
+        }
+        self.revoke(&token)?;
+        Ok(None)
     }
 
     /// The user a live token belongs to, refreshing its expiry.
@@ -366,6 +391,43 @@ impl Store {
             created_at,
             edited_at: None,
         })
+    }
+
+    /// [`Self::insert_message`], unless this author already sent `nonce` to
+    /// this conversation: a client that lost the connection before the echo
+    /// retries with the same nonce. Returns whether the message is new.
+    pub fn send_message(
+        &self,
+        conv: &str,
+        author: &str,
+        text: &str,
+        nonce: Option<&str>,
+    ) -> Result<(ChatMessage, bool)> {
+        let Some(nonce) = nonce else {
+            return Ok((self.insert_message(conv, author, text)?, true));
+        };
+        let mut recent = self.recent.lock().unwrap_or_else(|e| e.into_inner());
+        let sends = recent.entry(author.to_owned()).or_default();
+        if let Some((_, id)) = sends.iter().find(|(n, _)| n == nonce) {
+            let sent = self
+                .lock()
+                .query_row(
+                    "SELECT id, author, text, created_at, edited_at FROM messages
+                     WHERE id = ?1 AND conv = ?2",
+                    params![id, conv],
+                    |r| Self::row_to_message(conv, r),
+                )
+                .optional()?;
+            if let Some(message) = sent {
+                return Ok((message, false));
+            }
+        }
+        let message = self.insert_message(conv, author, text)?;
+        if sends.len() == RECENT_SENDS {
+            sends.pop_front();
+        }
+        sends.push_back((nonce.to_owned(), message.id));
+        Ok((message, true))
     }
 
     /// One page of history, oldest first, plus whether older messages exist.
@@ -580,6 +642,35 @@ mod tests {
         assert!(s.delete_message(m.id, "bob").is_err());
         s.delete_message(m.id, "alice").unwrap();
         assert!(s.history("#general", None).unwrap().0.is_empty());
+    }
+
+    #[test]
+    fn a_retried_send_is_stored_once() {
+        let s = store();
+        let send = |conv: &str, author: &str, nonce: Option<&str>| {
+            s.send_message(conv, author, "hi", nonce)
+        };
+        let (first, new) = send("#general", "alice", Some("n1")).unwrap();
+        assert!(new);
+        let (again, new) = send("#general", "alice", Some("n1")).unwrap();
+        assert!(!new);
+        assert_eq!(first, again);
+        // Someone else's nonce, another conversation and no nonce are all new.
+        assert!(send("#general", "bob", Some("n1")).unwrap().1);
+        assert!(send("@alice:bob", "alice", Some("n1")).unwrap().1);
+        assert!(send("#general", "alice", None).unwrap().1);
+        for i in 0..RECENT_SENDS {
+            send("#general", "alice", Some(&format!("later{i}"))).unwrap();
+        }
+        assert_eq!(s.recent.lock().unwrap()["alice"].len(), RECENT_SENDS);
+    }
+
+    #[test]
+    fn a_sign_in_that_raced_a_password_change_gets_no_session() {
+        let s = store();
+        s.set_password("alice", "new").unwrap();
+        assert_eq!(s.create_session_with("alice", "x").unwrap(), None);
+        assert!(s.create_session_with("alice", "new").unwrap().is_some());
     }
 
     #[test]

@@ -71,6 +71,21 @@ fn warn_cli_secrets() {
     }
 }
 
+/// Ctrl-C, or the SIGTERM a service manager sends. Stopping cleanly also
+/// folds SQLite's write-ahead log back into the database file.
+async fn stop_signal() {
+    #[cfg(unix)]
+    if let Ok(mut term) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+    {
+        tokio::select! {
+            _ = term.recv() => {}
+            _ = tokio::signal::ctrl_c() => {}
+        }
+        return;
+    }
+    let _ = tokio::signal::ctrl_c().await;
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
@@ -124,7 +139,7 @@ async fn main() -> anyhow::Result<()> {
                 limits: Limits::default(),
             };
             serve(listener, cfg, async {
-                let _ = tokio::signal::ctrl_c().await;
+                stop_signal().await;
                 tracing::info!("shutting down");
             })
             .await

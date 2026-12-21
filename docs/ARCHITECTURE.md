@@ -29,7 +29,8 @@ stored under a canonical key, `@alice:bob`, so both sides see the same history.
 Fan-out never blocks. Each connection has a bounded outbound queue; when it fills, that
 connection is closed and the client reconnects and catches up from history. Clients are
 rate-limited per action (including reads, channel creation, and voice), frames over 64 KiB
-are refused, unauthenticated sockets must sign in within 15 s, `/ws` checks `Origin` headers,
+are refused, unauthenticated sockets must sign in within 15 s, failed sign-ins and new accounts are limited
+per address (per /64 for IPv6), `/ws` checks `Origin` headers,
 HTTP responses include CSP and baseline security headers, and a background sweeper drops live
 sockets whose sessions were revoked (for example by `porch-server passwd`).
 
@@ -39,6 +40,7 @@ sockets whose sessions were revoked (for example by `porch-server passwd`).
 | --- | --- |
 | `lib/conn.js` | The socket: server URL resolution, ping every 25 s, treat 60 s of silence as dead, reconnect with backoff |
 | `lib/porch.svelte.js` | All client state as one Svelte 5 runes class: sign-in, conversations, drafts, unread, typing, optimistic sends |
+| `lib/messages.js` | The order of a conversation's messages |
 | `lib/voice.svelte.js` | Voice: microphone, the one `RTCPeerConnection`, who is in which room, mute, speaking detection |
 | `lib/markdown.js` | marked + DOMPurify; mentions and links |
 | `lib/platform.js` | Tauri vs browser: notifications, opening links, visibility |
@@ -48,6 +50,8 @@ sockets whose sessions were revoked (for example by `porch-server passwd`).
 Sends are optimistic: a message appears faded with a client nonce, and the server's echo
 replaces it. If the socket is down the message is marked "Didn't send." with Try again and Discard
 rather than queued silently.
+A retry carries the same nonce, and the server remembers each author's last 64, so a message
+whose echo was lost is not posted twice (until the server restarts).
 
 In a browser the client connects to `/ws` on its own origin (Vite proxies it in dev,
 the server serves both in production). The Tauri app asks for the server address at
@@ -104,4 +108,7 @@ once and `npx tauri android build --apk`. Not set up yet.
 
 One small VPS: `porch-server --web-dir /srv/porch/dist` bound to localhost, with Caddy in
 front for TLS (`reverse_proxy 127.0.0.1:7878`; Caddy upgrades WebSockets on its own).
-Back up by copying the SQLite file, or `sqlite3 porch.sqlite3 ".backup ..."` while live.
+
+Back up with `sqlite3 porch.sqlite3 ".backup copy.sqlite3"`, which is safe while the server
+runs. Copying the `.sqlite3` file alone is only safe after the server has stopped: until then
+the newest messages are in the `-wal` file next to it.

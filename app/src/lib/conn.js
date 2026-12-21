@@ -6,6 +6,7 @@
 
 const PING_EVERY = 25_000;
 const SILENCE_LIMIT = 60_000;
+const CONNECT_LIMIT = 15_000;
 const BACKOFF_MIN = 500;
 const BACKOFF_MAX = 15_000;
 
@@ -14,6 +15,7 @@ export class Connection {
   stopped = false;
   attempts = 0;
   retryTimer;
+  connectTimer;
   pingTimer;
   lastHeard = 0;
 
@@ -32,6 +34,7 @@ export class Connection {
   stop() {
     this.stopped = true;
     clearTimeout(this.retryTimer);
+    clearTimeout(this.connectTimer);
     clearInterval(this.pingTimer);
     window.removeEventListener("online", this.retryNow);
     document.removeEventListener("visibilitychange", this.onVisible);
@@ -59,9 +62,13 @@ export class Connection {
       return;
     }
     this.ws = ws;
+    // An unreachable address can leave a browser trying for minutes.
+    clearTimeout(this.connectTimer);
+    this.connectTimer = setTimeout(() => this.lost(ws), CONNECT_LIMIT);
 
     ws.onopen = () => {
       if (this.ws !== ws) return;
+      clearTimeout(this.connectTimer);
       this.attempts = 0;
       this.lastHeard = Date.now();
       this.handlers.status("open");
@@ -78,19 +85,24 @@ export class Connection {
         console.error("bad frame from server", err);
       }
     };
-    ws.onclose = () => {
-      if (this.ws !== ws) return;
-      this.ws = null;
-      clearInterval(this.pingTimer);
-      this.handlers.status("closed");
-      if (!this.stopped) this.scheduleRetry();
-    };
+    ws.onclose = () => this.lost(ws);
+  }
+
+  /** Give up on `ws` now. A dead one can take long to report its own close. */
+  lost(ws) {
+    if (this.ws !== ws) return;
+    this.ws = null;
+    clearTimeout(this.connectTimer);
+    clearInterval(this.pingTimer);
+    this.handlers.status("closed");
+    if (!this.stopped) this.scheduleRetry();
+    ws.close();
   }
 
   keepAlive() {
     if (Date.now() - this.lastHeard > SILENCE_LIMIT) {
       // The socket looks open but nothing comes back (sleep, Wi-Fi change).
-      this.ws?.close();
+      if (this.ws) this.lost(this.ws);
       return;
     }
     this.send({ type: "ping" });
