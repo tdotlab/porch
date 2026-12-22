@@ -234,6 +234,48 @@ async fn channel_messages_reach_everyone_with_nonce() {
 }
 
 #[tokio::test]
+async fn a_retry_after_a_lost_echo_is_not_posted_twice() {
+    let s = start(fast_limits(), None).await;
+    let mut alice = Client::register(&s, "alice").await;
+    let mut bob = Client::register(&s, "bob").await;
+    let hello = json!({"type": "send", "to": "@bob", "text": "hello", "nonce": "n1"});
+    alice.send(hello.clone()).await;
+    let first = alice.expect("message").await;
+    bob.expect("message").await;
+
+    let (mut again, _) = Client::login(&s, "alice", PASSWORD).await;
+    again.send(hello).await;
+    assert_eq!(again.expect("message").await, first);
+    bob.assert_nothing("message").await;
+    again
+        .send(json!({"type": "history", "to": "@bob", "before": null}))
+        .await;
+    let page = again.expect("history").await;
+    assert_eq!(page["messages"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn new_accounts_are_limited_per_address() {
+    let s = start(
+        Limits {
+            registrations: 2,
+            ..fast_limits()
+        },
+        None,
+    )
+    .await;
+    Client::register(&s, "alice").await;
+    Client::register(&s, "bob").await;
+    let mut c = Client::connect(&s).await;
+    c.send(json!({"type": "register", "username": "carol", "password": PASSWORD, "invite": null}))
+        .await;
+    assert_eq!(c.until("welcome").await["code"], "rate_limited");
+    // Signing in still works.
+    let (_, w) = Client::login(&s, "alice", PASSWORD).await;
+    assert_eq!(w["type"], "welcome");
+}
+
+#[tokio::test]
 async fn dms_stay_between_two_people() {
     let s = start(fast_limits(), None).await;
     let mut alice = Client::register(&s, "alice").await;

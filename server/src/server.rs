@@ -69,6 +69,8 @@ pub struct Limits {
     pub session_check_interval: Duration,
     pub login_failures: u32,
     pub login_window: Duration,
+    /// New accounts per address in one `login_window`.
+    pub registrations: u32,
     /// Failed sign-ins on one connection before it is closed.
     pub conn_auth_failures: u32,
     /// Concurrent Argon2 hashes (about 19 MiB each).
@@ -97,6 +99,7 @@ impl Default for Limits {
             session_check_interval: Duration::from_secs(2),
             login_failures: 5,
             login_window: Duration::from_secs(15 * 60),
+            registrations: 20,
             conn_auth_failures: 5,
             hash_concurrency: 2,
             max_connections: 256,
@@ -124,6 +127,7 @@ pub struct App {
     throttle: Throttle,
     ip_throttle: Throttle,
     invite_throttle: Throttle,
+    register_throttle: Throttle,
     hashing: Semaphore,
     hash_waiters: Semaphore,
     db_permits: Semaphore,
@@ -154,6 +158,7 @@ impl App {
                 cfg.limits.login_failures.saturating_mul(2),
                 cfg.limits.login_window,
             ),
+            register_throttle: Throttle::new(cfg.limits.registrations, cfg.limits.login_window),
             hashing: Semaphore::new(hash_concurrency),
             hash_waiters: Semaphore::new((hash_concurrency * 4).max(4)),
             db_permits: Semaphore::new(16),
@@ -331,6 +336,18 @@ pub async fn serve(
 
 struct PeerIp(IpAddr);
 
+/// The key failed attempts are counted under. One IPv6 customer usually holds
+/// a whole /64, so a single address would be free to rotate.
+fn throttle_key(ip: IpAddr) -> String {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => v4.to_string(),
+        IpAddr::V6(v6) => {
+            let [a, b, c, d, ..] = v6.segments();
+            format!("{a:x}:{b:x}:{c:x}:{d:x}::/64")
+        }
+    }
+}
+
 fn forwarded_ip(headers: &HeaderMap) -> Option<IpAddr> {
     let raw = headers.get("x-forwarded-for")?.to_str().ok()?;
     raw.rsplit(',')
@@ -348,7 +365,8 @@ impl<S: Send + Sync> FromRequestParts<S> for PeerIp {
             .extensions
             .get::<ConnectInfo<SocketAddr>>()
             .map(|ci| ci.0.ip());
-        let ip = match peer {
+        // A dual-stack listener reports IPv4 peers as `::ffff:a.b.c.d`.
+        let ip = match peer.map(|ip| ip.to_canonical()) {
             Some(ip) if ip.is_loopback() => forwarded_ip(&parts.headers).unwrap_or(ip),
             Some(ip) => ip,
             None => IpAddr::V4(Ipv4Addr::LOCALHOST),
@@ -385,7 +403,10 @@ fn strip_port(host: &str) -> &str {
 
 fn is_loopback_host(host: &str) -> bool {
     let h = strip_port(host);
-    h.eq_ignore_ascii_case("localhost") || h == "[::1]" || h == "::1" || h.starts_with("127.")
+    h.eq_ignore_ascii_case("localhost")
+        || h.trim_matches(['[', ']'])
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 fn origin_allowed(headers: &HeaderMap, extra: &[String]) -> bool {
@@ -712,7 +733,7 @@ impl Session {
         password: String,
         invite: Option<String>,
     ) -> Result<()> {
-        let ip_key = self.peer_ip.to_string();
+        let ip_key = throttle_key(self.peer_ip);
         self.app.ip_throttle.check(&ip_key, "this address")?;
         if let Some(expected) = self.app.invite_hash {
             self.app.invite_throttle.check(&ip_key, "invite codes")?;
@@ -729,6 +750,15 @@ impl Session {
         }
         let user = validate::username(&username)?;
         validate::password(&password)?;
+        self.app
+            .register_throttle
+            .check(&ip_key, "this address")
+            .map_err(|_| {
+                Error::user(
+                    ErrorCode::RateLimited,
+                    "Too many new accounts from this address. Try again later.",
+                )
+            })?;
         if self
             .app
             .db({
@@ -750,6 +780,7 @@ impl Session {
                 }
             })
             .await?;
+        self.app.register_throttle.fail(&ip_key);
         tracing::info!(user, "registered");
         self.app.hub.to_all(
             &frame(&ServerMessage::UserJoined { user: user.clone() }),
@@ -760,7 +791,7 @@ impl Session {
 
     async fn login(&mut self, username: String, password: String) -> Result<()> {
         let wrong = || Error::user(ErrorCode::AuthFailed, "Wrong username or password.");
-        let ip_key = self.peer_ip.to_string();
+        let ip_key = throttle_key(self.peer_ip);
         self.app.ip_throttle.check(&ip_key, "this address")?;
         let user = validate::username(&username).map_err(|_| wrong())?;
         let user_key = format!("{ip_key}:{user}");
@@ -778,7 +809,7 @@ impl Session {
                 move |st| st.password_hash(&u)
             })
             .await?;
-        if !self.app.verify(stored, password).await? {
+        if !self.app.verify(stored.clone(), password).await? {
             self.app.throttle.fail(&user_key);
             self.app.ip_throttle.fail(&ip_key);
             tracing::info!(user, "failed login");
@@ -789,14 +820,15 @@ impl Session {
             .app
             .db({
                 let u = user.clone();
-                move |st| st.create_session(&u)
+                move |st| st.create_session_with(&u, &stored.unwrap_or_default())
             })
-            .await?;
+            .await?
+            .ok_or_else(wrong)?;
         self.welcome(user, token).await
     }
 
     async fn resume(&mut self, token: String) -> Result<()> {
-        let ip_key = self.peer_ip.to_string();
+        let ip_key = throttle_key(self.peer_ip);
         self.app.ip_throttle.check(&ip_key, "this address")?;
         let user = self
             .app
@@ -950,12 +982,15 @@ impl Session {
         let text = validate::text(&text)?;
         let nonce = nonce.filter(|n| n.len() <= 64);
         let (_, key) = self.conv(&to).await?;
-        let (conv, message) = self
+        let (conv, message, new) = self
             .app
-            .db(move |st| {
-                let m = st.insert_message(&key, &me, &text)?;
-                st.mark_read(&me, &key, m.id)?;
-                Ok((key, m))
+            .db({
+                let nonce = nonce.clone();
+                move |st| {
+                    let (m, new) = st.send_message(&key, &me, &text, nonce.as_deref())?;
+                    st.mark_read(&me, &key, m.id)?;
+                    Ok((key, m, new))
+                }
             })
             .await?;
         // Echo the client-local nonce only to the sending connection.
@@ -963,6 +998,9 @@ impl Session {
             message: message.clone(),
             nonce,
         });
+        if !new {
+            return Ok(()); // a retry: everyone else already has it
+        }
         self.app.hub.to_conv_except(
             &conv,
             &frame(&ServerMessage::Message {
@@ -1244,5 +1282,29 @@ impl Session {
             self.app.close_seat_tracks(seat);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ipv6_addresses_share_their_64_and_mapped_ipv4_is_ipv4() {
+        let key = |ip: &str| throttle_key(ip.parse().unwrap());
+        assert_eq!(key("2001:db8:1:2::1"), key("2001:db8:1:2:ffff::9"));
+        assert_ne!(key("2001:db8:1:2::1"), key("2001:db8:1:3::1"));
+        assert_eq!(key("::ffff:203.0.113.7"), key("203.0.113.7"));
+        assert_ne!(key("203.0.113.7"), key("203.0.113.8"));
+    }
+
+    #[test]
+    fn only_real_loopback_hosts_count_as_loopback() {
+        for host in ["localhost:1420", "LOCALHOST", "127.0.0.1:7878", "[::1]:80"] {
+            assert!(is_loopback_host(host), "{host}");
+        }
+        for host in ["127.evil.example", "localhost.evil.example", "10.0.0.1"] {
+            assert!(!is_loopback_host(host), "{host}");
+        }
     }
 }

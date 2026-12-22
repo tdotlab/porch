@@ -1,9 +1,9 @@
 // Client state: one instance, shared by every component.
 //
 // A conversation ("conv") is keyed "#channel" or "@user" and looks like
-//   { key, messages, loaded, loading, older, hasMore, lastId, lastRead, attention }
-// where `older` means the request in flight is for an older page and
-// `attention` counts DMs and @mentions that arrived since the last read.
+//   { key, messages, loaded, loading, older, hasMore, gone, lastId, lastRead, attention }
+// where `older` means the request in flight is for an older page, `gone` lists
+// messages deleted while a page is on its way, and `attention` counts DMs and @mentions that arrived since the last read.
 // Messages are the server's ChatMessage ({ id, to, author, text, created_at,
 // edited_at }) plus, while unconfirmed, `nonce` and `state` ("pending" or
 // "failed"). The wire format lives in server/src/protocol.rs.
@@ -11,6 +11,7 @@
 import { SvelteSet } from "svelte/reactivity";
 import { Connection, serverUrl } from "./conn.js";
 import { mentions, setKnownUsers, setMe } from "./markdown.js";
+import { place } from "./messages.js";
 import { appIsVisible, notify } from "./platform.js";
 import { Voice } from "./voice.svelte.js";
 
@@ -24,6 +25,7 @@ const KEY = {
 const TYPING_TTL = 6000;
 const PENDING_TIMEOUT = 15_000;
 const NOTICE_FOR = 6000;
+const RELOAD_AFTER = 3000;
 const MAX_INACTIVE_MESSAGES = 200;
 const PROTOCOL_VERSION = 1;
 
@@ -72,6 +74,7 @@ class Porch {
   seq = 0;
   lastTypingSent = 0;
   noticeTimer;
+  reloadTimer;
 
   constructor() {
     setInterval(() => this.pruneTyping(), 1000);
@@ -111,14 +114,16 @@ class Porch {
   }
 
   endSession(why) {
-    const conn = this.conn;
+    // Frames already queued, such as `logout`, still go out before the close.
+    this.conn?.stop();
     this.conn = null;
-    // Give the logout frame time to leave before the socket closes (the server
-    // normally closes it immediately on receiving `logout`).
-    setTimeout(() => conn?.stop(), 1500);
+    this.status = "closed";
+    // Another tab may have signed in again and stored a newer token.
+    if (localStorage.getItem(KEY.token) === this.token) {
+      localStorage.removeItem(KEY.token);
+      localStorage.removeItem(KEY.tokenServer);
+    }
     this.token = null;
-    localStorage.removeItem(KEY.token);
-    localStorage.removeItem(KEY.tokenServer);
     this.pendingAuth = null;
     this.pendingChannel = null;
     this.me = "";
@@ -184,7 +189,9 @@ class Porch {
         return this.onError(msg.code, msg.message);
       case "history": {
         const conv = this.conv(msg.to);
-        const page = msg.messages;
+        // Leave out what was deleted while the page was on its way.
+        const page = msg.messages.filter((m) => !conv.gone.includes(m.id));
+        conv.gone = [];
         if (conv.older) {
           const known = new Set(conv.messages.map((m) => m.id));
           conv.messages = [...page.filter((m) => !known.has(m.id)), ...conv.messages];
@@ -215,7 +222,9 @@ class Porch {
       }
       case "deleted": {
         const conv = this.convs[convOf(msg, this.me)];
-        if (conv) conv.messages = conv.messages.filter((m) => m.id !== msg.id);
+        if (!conv) return;
+        conv.messages = conv.messages.filter((m) => m.id !== msg.id);
+        if (conv.loading) conv.gone.push(msg.id);
         return;
       }
       case "channel_created":
@@ -279,6 +288,7 @@ class Porch {
       conv.loaded = false;
       conv.loading = false;
       conv.older = false;
+      conv.gone = [];
     }
     for (const s of msg.convs) {
       const conv = this.conv(s.to);
@@ -318,7 +328,7 @@ class Porch {
     }
     // Requests are answered in order, so the oldest unconfirmed send is the
     // likeliest culprit when a send-type error comes back.
-    if (code === "rate_limited" || code === "bad_request" || code === "not_found") {
+    if (code === "rate_limited" || code === "bad_request" || code === "not_found" || code === "internal") {
       for (const conv of Object.values(this.convs)) {
         const m = conv.messages.find((x) => x.state === "pending");
         if (m) {
@@ -326,6 +336,12 @@ class Porch {
           break;
         }
       }
+      // Or it was a history request: without an answer it would load forever.
+      clearTimeout(this.reloadTimer);
+      this.reloadTimer = setTimeout(() => {
+        for (const conv of Object.values(this.convs)) conv.loading = false;
+        if (this.phase === "ready") this.load(this.current);
+      }, RELOAD_AFTER);
     }
     this.toast(message);
   }
@@ -334,14 +350,7 @@ class Porch {
     const key = convOf(message, this.me);
     const conv = this.conv(key);
     if (conv.loaded || conv.loading) {
-      const mine = nonce ? conv.messages.findIndex((m) => m.nonce === nonce) : -1;
-      if (mine >= 0) conv.messages[mine] = message;
-      else if (!conv.messages.some((m) => m.id === message.id)) {
-        // Keep unsent messages at the bottom.
-        const firstUnsent = conv.messages.findIndex((m) => m.state);
-        if (firstUnsent < 0) conv.messages.push(message);
-        else conv.messages.splice(firstUnsent, 0, message);
-      }
+      conv.messages = place(conv.messages, message, nonce);
       if (key !== this.current && conv.messages.length > MAX_INACTIVE_MESSAGES) {
         const drop = conv.messages.length - MAX_INACTIVE_MESSAGES;
         conv.messages = conv.messages.slice(drop);
@@ -376,6 +385,7 @@ class Porch {
       loading: false,
       older: false,
       hasMore: false,
+      gone: [],
       lastId: 0,
       lastRead: 0,
       attention: 0,
@@ -472,13 +482,17 @@ class Porch {
   }
 
   edit(id, text) {
-    this.editing = null;
     const trimmed = text.trim();
-    if (trimmed) this.send({ type: "edit", id, text: trimmed });
+    if (trimmed && !this.send({ type: "edit", id, text: trimmed })) {
+      // Leave the editor open: the text is nowhere else.
+      this.toast("Not connected, so that edit isn't saved yet.");
+      return;
+    }
+    this.editing = null;
   }
 
   remove(id) {
-    this.send({ type: "delete", id });
+    if (!this.send({ type: "delete", id })) this.toast("Not connected, so that message isn't deleted.");
   }
 
   lastOwn(key) {
